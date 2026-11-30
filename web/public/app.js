@@ -1300,7 +1300,7 @@ function updateFileCardReady(cardEl, filename, sizeStr, downloadUrl, transferId,
   const track = cardEl.querySelector(".file-progress-track");
   if (track) track.classList.add("hidden");
   const statusSpan = cardEl.querySelector(".file-card-status span:first-child");
-  if (statusSpan) statusSpan.textContent = `✓ Ready (${sizeStr})`;
+  if (statusSpan) statusSpan.textContent = `Ready (${sizeStr})`;
   const pctSpan = cardEl.querySelector(".pct-text");
   if (pctSpan) pctSpan.textContent = "";
 
@@ -1933,7 +1933,7 @@ async function startCaptureDevice(preferredDeviceId = "") {
 
     broadcastCaptureStatus(true);
     updateCaptureTriggerButtonVisibility();
-    showToast("Camera armed! Other devices can now take photos.");
+    showToast("Camera armed. Other devices can now take photos.");
   } catch (err) {
     console.error("Camera access failed:", err);
     showToast(`Camera error: ${err.message || err.name}`);
@@ -2106,7 +2106,7 @@ async function captureLocalStill() {
 async function handleRemoteCaptureTrigger(packet) {
   if (!state.isCaptureArmed) return;
   const requester = packet.requestedBy || packet.fromUser || "peer";
-  showToast(`📸 Photo triggered by ${requester}!`);
+  showToast(`Photo triggered by ${requester}`);
 
   const blob = await takeCameraSnapshotBlob();
   if (!blob) return console.warn("Failed to capture photo for remote trigger");
