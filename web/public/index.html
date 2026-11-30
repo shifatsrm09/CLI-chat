@@ -283,18 +283,28 @@
   </div>
 
   <!-- IMAGE LIGHTBOX MODAL -->
-  <div id="image-lightbox-modal" class="modal-overlay hidden" aria-hidden="true" role="dialog" aria-label="Image Preview" onclick="closeImageLightbox()">
+  <div id="image-lightbox-modal" class="modal-overlay hidden lightbox-fullscreen" aria-hidden="true" role="dialog" aria-label="Image Preview" onclick="closeImageLightbox()">
     <div class="lightbox-content" onclick="event.stopPropagation()">
-      <button type="button" class="lightbox-close" onclick="closeImageLightbox()" aria-label="Close Preview">✕</button>
-      <div class="lightbox-image-wrap">
-        <img id="lightbox-img" src="" alt="Captured Image">
+      <div class="lightbox-topbar">
+        <div class="lightbox-meta">
+          <span id="lightbox-caption">Photo Preview</span>
+          <span id="lightbox-res-badge" class="lightbox-badge hidden"></span>
+        </div>
+        <div class="lightbox-controls">
+          <button type="button" class="lightbox-tool-btn" onclick="adjustLightboxZoom(1 / 1.25)" title="Zoom Out" aria-label="Zoom Out">−</button>
+          <button type="button" class="lightbox-tool-btn lightbox-zoom-label" id="lightbox-zoom-label" onclick="toggleLightboxActualSize()" title="Toggle Fit / 100% Full Resolution">100%</button>
+          <button type="button" class="lightbox-tool-btn" onclick="adjustLightboxZoom(1.25)" title="Zoom In" aria-label="Zoom In">+</button>
+          <button type="button" class="lightbox-tool-btn" id="lightbox-copy-btn" onclick="copyLightboxImage(this)" title="Copy Image to Clipboard" aria-label="Copy Image to Clipboard">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+          </button>
+          <a id="lightbox-download-link" class="lightbox-tool-btn download" href="#" download="" title="Download Full Resolution" aria-label="Download Full Resolution">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+          </a>
+          <button type="button" class="lightbox-tool-btn close" onclick="closeImageLightbox()" title="Close (Esc)" aria-label="Close Preview">✕</button>
+        </div>
       </div>
-      <div class="lightbox-footer">
-        <span id="lightbox-caption">Photo Preview</span>
-        <a id="lightbox-download-link" class="btn-file download" href="#" download="">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-          <span>Download Full Res</span>
-        </a>
+      <div class="lightbox-stage" id="lightbox-stage">
+        <img id="lightbox-img" src="" alt="Captured Image" draggable="false">
       </div>
     </div>
   </div>

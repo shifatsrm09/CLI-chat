@@ -73,8 +73,11 @@ const elements = {
   viewfinderStatusText: document.getElementById("viewfinder-status-text"),
   vfMinIcon: document.getElementById("vf-min-icon"),
   imageLightboxModal: document.getElementById("image-lightbox-modal"),
+  lightboxStage: document.getElementById("lightbox-stage"),
   lightboxImg: document.getElementById("lightbox-img"),
   lightboxCaption: document.getElementById("lightbox-caption"),
+  lightboxResBadge: document.getElementById("lightbox-res-badge"),
+  lightboxZoomLabel: document.getElementById("lightbox-zoom-label"),
   lightboxDownloadLink: document.getElementById("lightbox-download-link"),
 };
 
@@ -100,6 +103,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   initMobileViewport();
   initDragAndDrop();
   initViewfinderDrag();
+  initLightboxZoom();
 
   const savedUser = localStorage.getItem("cfat_username") || "";
   if (savedUser) {
@@ -1190,6 +1194,107 @@ function updateFileCardDone(cardEl, text) {
   if (pctSpan) pctSpan.textContent = "";
 }
 
+function convertImageUrlToPngBlob(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0);
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("PNG conversion failed"));
+      }, "image/png");
+    };
+    img.onerror = () => reject(new Error("Failed to load image for clipboard"));
+    img.src = url;
+  });
+}
+
+async function copyImageToClipboard(url, btnEl) {
+  if (!url) return;
+  if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
+    showToast("Clipboard image copy is not supported in this browser");
+    return;
+  }
+
+  const markCopied = () => {
+    showToast("Image copied to clipboard");
+    if (btnEl) {
+      btnEl.classList.add("copied");
+      setTimeout(() => btnEl.classList.remove("copied"), 1500);
+    }
+  };
+
+  try {
+    // Passing a Promise<Blob> preserves user-gesture context in Safari/WebKit
+    const pngPromise = convertImageUrlToPngBlob(url);
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": pngPromise })]);
+    markCopied();
+  } catch (_) {
+    try {
+      const pngBlob = await convertImageUrlToPngBlob(url);
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+      markCopied();
+    } catch (err) {
+      console.error("Copy image failed:", err);
+      showToast("Could not copy image to clipboard");
+    }
+  }
+}
+
+function attachImageCardUI(cardEl, url, filename) {
+  if (!cardEl || !url) return;
+
+  let previewEl = cardEl.querySelector(".file-card-preview");
+  if (!previewEl) {
+    previewEl = document.createElement("div");
+    previewEl.className = "file-card-preview";
+    previewEl.onclick = () => openImageLightbox(url, filename);
+    previewEl.innerHTML = `
+      <img src="${url}" class="file-card-img" alt="${escapeHTML(filename)}" loading="lazy">
+      <div class="preview-overlay">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
+        <span>Open Full Res</span>
+      </div>
+    `;
+    const mainEl = cardEl.querySelector(".file-card-main");
+    if (mainEl && mainEl.nextSibling) {
+      cardEl.insertBefore(previewEl, mainEl.nextSibling);
+    } else {
+      cardEl.appendChild(previewEl);
+    }
+  }
+
+  let actions = cardEl.querySelector(".file-card-actions");
+  if (!actions) {
+    actions = document.createElement("div");
+    actions.className = "file-card-actions";
+    cardEl.appendChild(actions);
+  }
+
+  actions.innerHTML = `
+    <button type="button" class="btn-file open-img" data-action="open">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"></path><path d="M9 21H3v-6"></path><path d="M21 3l-7 7"></path><path d="M3 21l7-7"></path></svg>
+      <span>Open</span>
+    </button>
+    <button type="button" class="btn-file icon-only copy-img" data-action="copy" title="Copy image to clipboard" aria-label="Copy image to clipboard">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+    </button>
+    <a class="btn-file icon-only download" href="${url}" download="${escapeHTML(filename)}" title="Download image" aria-label="Download image">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+    </a>
+  `;
+
+  const openBtn = actions.querySelector('[data-action="open"]');
+  if (openBtn) openBtn.onclick = () => openImageLightbox(url, filename);
+
+  const copyBtn = actions.querySelector('[data-action="copy"]');
+  if (copyBtn) copyBtn.onclick = () => copyImageToClipboard(url, copyBtn);
+}
+
 function updateFileCardReady(cardEl, filename, sizeStr, downloadUrl, transferId, isText) {
   if (!cardEl) return;
   const track = cardEl.querySelector(".file-progress-track");
@@ -1199,27 +1304,10 @@ function updateFileCardReady(cardEl, filename, sizeStr, downloadUrl, transferId,
   const pctSpan = cardEl.querySelector(".pct-text");
   if (pctSpan) pctSpan.textContent = "";
 
-  // Inline Image Preview for image files (captures, photos, graphics)
+  // Inline Image Preview + 3 actions (Open, Copy, Download) for image files
   if (isImageFile(filename) && downloadUrl) {
-    let previewEl = cardEl.querySelector(".file-card-preview");
-    if (!previewEl) {
-      previewEl = document.createElement("div");
-      previewEl.className = "file-card-preview";
-      previewEl.onclick = () => openImageLightbox(downloadUrl, filename);
-      previewEl.innerHTML = `
-        <img src="${downloadUrl}" class="file-card-img" alt="${escapeHTML(filename)}" loading="lazy">
-        <div class="preview-overlay">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
-          <span>View Photo</span>
-        </div>
-      `;
-      const mainEl = cardEl.querySelector(".file-card-main");
-      if (mainEl && mainEl.nextSibling) {
-        cardEl.insertBefore(previewEl, mainEl.nextSibling);
-      } else {
-        cardEl.appendChild(previewEl);
-      }
-    }
+    attachImageCardUI(cardEl, downloadUrl, filename);
+    return;
   }
 
   const actions = cardEl.querySelector(".file-card-actions") || document.createElement("div");
@@ -1250,7 +1338,7 @@ function updateFileCardReady(cardEl, filename, sizeStr, downloadUrl, transferId,
 function updateOutgoingFileCardDone(cardEl, text, transferId, filename, isText) {
   updateFileCardDone(cardEl, text);
 
-  // Render outgoing image preview so sender immediately sees what they captured/sent
+  // Render outgoing image preview + 3 actions (Open, Copy, Download)
   if (isImageFile(filename) && transferId && cardEl) {
     const regItem = state.fileRegistry[transferId] || state.outgoingTransfers[transferId];
     if (regItem) {
@@ -1262,25 +1350,7 @@ function updateOutgoingFileCardDone(cardEl, text, transferId, filename, isText) 
         } catch (_) {}
       }
       if (blobUrl) {
-        let previewEl = cardEl.querySelector(".file-card-preview");
-        if (!previewEl) {
-          previewEl = document.createElement("div");
-          previewEl.className = "file-card-preview";
-          previewEl.onclick = () => openImageLightbox(blobUrl, filename);
-          previewEl.innerHTML = `
-            <img src="${blobUrl}" class="file-card-img" alt="${escapeHTML(filename)}" loading="lazy">
-            <div class="preview-overlay">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
-              <span>View Photo</span>
-            </div>
-          `;
-          const mainEl = cardEl.querySelector(".file-card-main");
-          if (mainEl && mainEl.nextSibling) {
-            cardEl.insertBefore(previewEl, mainEl.nextSibling);
-          } else {
-            cardEl.appendChild(previewEl);
-          }
-        }
+        attachImageCardUI(cardEl, blobUrl, filename);
       }
     }
   }
@@ -2086,25 +2156,211 @@ function toggleViewfinderMinimize() {
   }
 }
 
+const lightboxState = {
+  url: "",
+  filename: "",
+  zoom: 1,
+  fitScale: 1,
+  panX: 0,
+  panY: 0,
+  natW: 0,
+  natH: 0,
+};
+
+function applyLightboxTransform() {
+  if (!elements.lightboxImg) return;
+  elements.lightboxImg.style.transform = `translate(${lightboxState.panX}px, ${lightboxState.panY}px) scale(${lightboxState.zoom})`;
+  if (elements.lightboxZoomLabel) {
+    elements.lightboxZoomLabel.textContent = `${Math.round(lightboxState.zoom * 100)}%`;
+  }
+}
+
+function setLightboxZoomAt(newZoom, clientX = null, clientY = null) {
+  const clamped = Math.min(8, Math.max(0.08, newZoom));
+  if (clientX !== null && clientY !== null && elements.lightboxStage) {
+    const rect = elements.lightboxStage.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dx = clientX - cx;
+    const dy = clientY - cy;
+    const ratio = clamped / lightboxState.zoom;
+    lightboxState.panX = dx - ratio * (dx - lightboxState.panX);
+    lightboxState.panY = dy - ratio * (dy - lightboxState.panY);
+  }
+  lightboxState.zoom = clamped;
+  applyLightboxTransform();
+}
+
+function adjustLightboxZoom(factor) {
+  setLightboxZoomAt(lightboxState.zoom * factor);
+}
+
+function toggleLightboxActualSize() {
+  const nearActual = Math.abs(lightboxState.zoom - 1) < 0.03;
+  lightboxState.panX = 0;
+  lightboxState.panY = 0;
+  lightboxState.zoom = nearActual ? lightboxState.fitScale : 1;
+  applyLightboxTransform();
+}
+
+function copyLightboxImage(btnEl) {
+  if (lightboxState.url) {
+    copyImageToClipboard(lightboxState.url, btnEl);
+  }
+}
+
 function openImageLightbox(url, filename) {
   if (!elements.imageLightboxModal || !elements.lightboxImg) return;
-  elements.lightboxImg.src = url;
+  const img = elements.lightboxImg;
+
+  lightboxState.url = url;
+  lightboxState.filename = filename || "Photo";
+  lightboxState.zoom = 1;
+  lightboxState.fitScale = 1;
+  lightboxState.panX = 0;
+  lightboxState.panY = 0;
+
   if (elements.lightboxCaption) {
-    elements.lightboxCaption.textContent = filename || "Photo";
+    elements.lightboxCaption.textContent = lightboxState.filename;
+  }
+  if (elements.lightboxResBadge) {
+    elements.lightboxResBadge.classList.add("hidden");
+    elements.lightboxResBadge.textContent = "";
   }
   if (elements.lightboxDownloadLink) {
     elements.lightboxDownloadLink.href = url;
     elements.lightboxDownloadLink.download = filename || "photo.jpg";
   }
+
   elements.imageLightboxModal.classList.remove("hidden");
   elements.imageLightboxModal.setAttribute("aria-hidden", "false");
+
+  img.onload = () => {
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    lightboxState.natW = natW;
+    lightboxState.natH = natH;
+
+    if (elements.lightboxResBadge && natW && natH) {
+      elements.lightboxResBadge.textContent = `${natW} × ${natH}`;
+      elements.lightboxResBadge.classList.remove("hidden");
+    }
+
+    if (elements.lightboxStage && natW && natH) {
+      const rect = elements.lightboxStage.getBoundingClientRect();
+      lightboxState.fitScale = Math.min(1, (rect.width * 0.96) / natW, (rect.height * 0.96) / natH);
+      // Open at full native resolution (1:1) when it fits, or fit-to-stage if larger than screen
+      lightboxState.zoom = lightboxState.fitScale;
+    }
+    lightboxState.panX = 0;
+    lightboxState.panY = 0;
+    applyLightboxTransform();
+  };
+
+  img.src = url;
+  applyLightboxTransform();
 }
 
 function closeImageLightbox() {
   if (!elements.imageLightboxModal) return;
   elements.imageLightboxModal.classList.add("hidden");
   elements.imageLightboxModal.setAttribute("aria-hidden", "true");
-  if (elements.lightboxImg) elements.lightboxImg.src = "";
+  if (elements.lightboxImg) {
+    elements.lightboxImg.onload = null;
+    elements.lightboxImg.src = "";
+  }
+  lightboxState.url = "";
+}
+
+function initLightboxZoom() {
+  const stage = elements.lightboxStage;
+  if (!stage) return;
+
+  // Scroll wheel to zoom in / zoom out around cursor
+  stage.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    setLightboxZoomAt(lightboxState.zoom * factor, e.clientX, e.clientY);
+  }, { passive: false });
+
+  // Double-click to toggle Fit vs 100% Full Resolution
+  stage.addEventListener("dblclick", (e) => {
+    e.preventDefault();
+    toggleLightboxActualSize();
+  });
+
+  // Mouse drag to pan
+  let isPanning = false;
+  let startX = 0;
+  let startY = 0;
+  let startPanX = 0;
+  let startPanY = 0;
+
+  stage.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    isPanning = true;
+    startX = e.clientX;
+    startY = e.clientY;
+    startPanX = lightboxState.panX;
+    startPanY = lightboxState.panY;
+    stage.classList.add("dragging");
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!isPanning) return;
+    lightboxState.panX = startPanX + (e.clientX - startX);
+    lightboxState.panY = startPanY + (e.clientY - startY);
+    applyLightboxTransform();
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (!isPanning) return;
+    isPanning = false;
+    stage.classList.remove("dragging");
+  });
+
+  // Touch pan & pinch-to-zoom for mobile
+  let pinchDist = 0;
+  let pinchStartZoom = 1;
+
+  stage.addEventListener("touchstart", (e) => {
+    if (e.touches.length === 1) {
+      isPanning = true;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      startPanX = lightboxState.panX;
+      startPanY = lightboxState.panY;
+    } else if (e.touches.length === 2) {
+      isPanning = false;
+      pinchDist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      pinchStartZoom = lightboxState.zoom;
+    }
+  }, { passive: false });
+
+  stage.addEventListener("touchmove", (e) => {
+    e.preventDefault();
+    if (e.touches.length === 1 && isPanning) {
+      lightboxState.panX = startPanX + (e.touches[0].clientX - startX);
+      lightboxState.panY = startPanY + (e.touches[0].clientY - startY);
+      applyLightboxTransform();
+    } else if (e.touches.length === 2 && pinchDist > 0) {
+      const dist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      setLightboxZoomAt(pinchStartZoom * (dist / pinchDist), midX, midY);
+    }
+  }, { passive: false });
+
+  stage.addEventListener("touchend", () => {
+    isPanning = false;
+    pinchDist = 0;
+  });
 }
 
 function initViewfinderDrag() {
