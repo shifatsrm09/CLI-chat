@@ -114,6 +114,7 @@ let targetDebounceTimer      = null;
 let targetLastMtime          = 0;
 let targetLastFileHash       = "";
 let targetPendingUpdateTimer = null;
+let pendingStartupTarget = null;
 
 /* ─── Boot Flow ─────────────────────────────────────────────────── */
 
@@ -122,7 +123,16 @@ let targetPendingUpdateTimer = null;
 
     try {
         if (!username) {
-            username = await askQuestion(`${c.bold}Username: ${c.reset}`);
+            const firstInput = await askQuestion(`${c.bold}Username: ${c.reset}`);
+            // The native Select Target button can be clicked before the
+            // username prompt appears. Preserve that command and ask for the
+            // username instead of treating the command as the handle.
+            if (firstInput.trim().toLowerCase().startsWith("/target ")) {
+                pendingStartupTarget = firstInput.trim().slice(8).trim().replace(/^['"]|['"]$/g, "");
+                username = await askQuestion(`${c.bold}Username: ${c.reset}`);
+            } else {
+                username = firstInput;
+            }
         }
         username = sanitizeUsername(username);
         if (!username) {
@@ -149,6 +159,11 @@ let targetPendingUpdateTimer = null;
     }
 
     startChat();
+    if (pendingStartupTarget) {
+        const startupTarget = pendingStartupTarget;
+        pendingStartupTarget = null;
+        setTargetFile(startupTarget);
+    }
 })();
 
 /* ─── Helpers ───────────────────────────────────────────────────── */
@@ -655,6 +670,8 @@ function sendWebAction(payload) {
 }
 
 function handleConnectionDrop(attempt, reason) {
+    if (attempt && attempt.dropHandled) return;
+    if (attempt) attempt.dropHandled = true;
     if (attempt && attempt.timeoutTimer) {
         clearTimeout(attempt.timeoutTimer);
         attempt.timeoutTimer = null;
@@ -1178,8 +1195,15 @@ function finalizeIncomingTransfer(transfer) {
         const fileBuffer = transfer.compressed
             ? zlib.inflateRawSync(combined)
             : combined;
-        const savePath = safeFilename(transfer.filename);
-        const resolvedSavePath = path.resolve(process.cwd(), savePath);
+        const fallbackSavePath = safeFilename(transfer.filename);
+        // A target is an absolute path chosen by the user. When the incoming
+        // file has the same basename, update that exact file instead of
+        // saving a second copy beside the GLU executable.
+        const targetMatches = targetFilePath &&
+            path.basename(targetFilePath).toLowerCase() ===
+            path.basename(transfer.filename).toLowerCase();
+        const savePath = targetMatches ? targetFilePath : fallbackSavePath;
+        const resolvedSavePath = path.resolve(savePath);
 
         // If incoming file is our target file, record its hash to suppress watcher echo
         if (targetFilePath && path.resolve(targetFilePath) === resolvedSavePath) {

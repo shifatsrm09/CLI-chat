@@ -937,6 +937,10 @@ void ShowConsole(bool show) {
             ShowWindow(g_hTargetBtnWnd, SW_SHOWNOACTIVATE);
         }
     } else {
+        if (g_bIsLocked) {
+            UpdateTargetButtonPosition();
+            return;
+        }
         g_bIsLocked = true;
         ShowWindow(g_hConsole, SW_HIDE);
         ShowTrayBalloon(L"glu", L"glu is locked in the background. Double-click tray icon to unlock.");
