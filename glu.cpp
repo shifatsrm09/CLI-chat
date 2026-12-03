@@ -26,6 +26,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <commdlg.h>
+#include <shlobj.h>
 #include <string>
 #include <vector>
 
@@ -38,6 +40,7 @@
 #define ID_TRAY_EXIT       2004
 #define IDT_HOOK_WATCHDOG  5001
 #define IDT_WRONG_FLASH    6001
+#define IDT_TARGET_POSITION 6002
 
 #define WM_APP_TRAY        (WM_APP + 1)
 #define IDR_EMBEDDED_DEV   101
@@ -56,6 +59,10 @@ static HANDLE           g_hSingleMutex      = NULL;
 
 static HANDLE           g_hChildProcess     = NULL;
 static HANDLE           g_hWaitThread       = NULL;
+static HWND             g_hTargetBtnWnd     = NULL;
+static HWINEVENTHOOK    g_hWinEventHook     = NULL;
+static bool             g_bTargetBtnHover   = false;
+static std::wstring     g_szSelectedTarget;
 
 /* ─── Security PIN State ─────────────────────────────────────────────────── */
 static const wchar_t*   GLU_PIN_CODE        = L"CFAT";
@@ -82,6 +89,10 @@ bool FileExists(const std::wstring& path);
 std::wstring ResolveOrExtractEngine(HINSTANCE hInstance, const std::wstring& appDir);
 bool ExtractResourceToFile(HINSTANCE hInstance, int resId, const std::wstring& destPath);
 bool IsPointInConsoleCloseButton(POINT pt);
+LRESULT CALLBACK TargetBtnWndProc(HWND, UINT, WPARAM, LPARAM);
+void CreateTargetButton(HINSTANCE hInstance);
+void UpdateTargetButtonPosition();
+void OpenSelectTargetDialog();
 
 /* ─── Helper: File Existence Check ───────────────────────────────────────── */
 bool FileExists(const std::wstring& path) {
@@ -602,7 +613,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     EnsureHooksInstalled();
 
     // 6. Hook Health Watchdog Timer (checks hook validity every 1000ms)
-    SetTimer(g_hWndHost, IDT_HOOK_WATCHDOG, 1000, NULL);
+    SetTimer(g_hWndHost, IDT_HOOK_WATCHDOG, 200, NULL);
+    CreateTargetButton(hInstance);
 
     // 7. Forward any CLI arguments passed to glu.exe
     std::wstring cmdArgs;
@@ -699,6 +711,220 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     return 0;
 }
 
+/* ─── Select Target File Dialog (Defaults to Downloads Folder) ──────────── */
+static void InjectTextToConsole(const std::wstring& text) {
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn == INVALID_HANDLE_VALUE || !hIn) return;
+
+    std::vector<INPUT_RECORD> records;
+    records.reserve(text.size() * 2);
+    for (wchar_t ch : text) {
+        INPUT_RECORD recDown = {};
+        recDown.EventType = KEY_EVENT;
+        recDown.Event.KeyEvent.bKeyDown = TRUE;
+        recDown.Event.KeyEvent.wRepeatCount = 1;
+        recDown.Event.KeyEvent.uChar.UnicodeChar = ch;
+        records.push_back(recDown);
+
+        INPUT_RECORD recUp = recDown;
+        recUp.Event.KeyEvent.bKeyDown = FALSE;
+        records.push_back(recUp);
+    }
+
+    if (!records.empty()) {
+        DWORD written = 0;
+        WriteConsoleInputW(hIn, records.data(), (DWORD)records.size(), &written);
+    }
+}
+
+void OpenSelectTargetDialog() {
+    wchar_t szFile[MAX_PATH * 2] = {0};
+    PWSTR pszDownloads = NULL;
+    std::wstring initialDir;
+    static const KNOWNFOLDERID kDownloadsId = {
+        0x374DE290, 0x123F, 0x4565, { 0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B }
+    };
+    if (SUCCEEDED(SHGetKnownFolderPath(kDownloadsId, 0, NULL, &pszDownloads)) && pszDownloads) {
+        initialDir = pszDownloads;
+        CoTaskMemFree(pszDownloads);
+    }
+
+    OPENFILENAMEW ofn = {0};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hConsole;
+    ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = szFile;
+    ofn.nMaxFile = (DWORD)(sizeof(szFile) / sizeof(wchar_t));
+    ofn.lpstrInitialDir = initialDir.empty() ? NULL : initialDir.c_str();
+    ofn.lpstrTitle = L"Select Target";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (GetOpenFileNameW(&ofn)) {
+        g_szSelectedTarget = szFile;
+        // Feed the same command a user would type, including Enter. The
+        // previous code only inserted the path, so the client never ran it.
+        std::wstring command = L"/target \"" + g_szSelectedTarget + L"\"\r";
+        InjectTextToConsole(command);
+    }
+
+    if (g_hConsole && IsWindow(g_hConsole)) {
+        SetForegroundWindow(g_hConsole);
+    }
+}
+
+/* ─── "Select Target" Floating Button Overlay for Console ────────────────── */
+void UpdateTargetButtonPosition() {
+    if (!g_hTargetBtnWnd || !IsWindow(g_hTargetBtnWnd)) return;
+
+    if (g_bIsLocked || !g_hConsole || !IsWindow(g_hConsole) ||
+        !IsWindowVisible(g_hConsole) || IsIconic(g_hConsole)) {
+        ShowWindow(g_hTargetBtnWnd, SW_HIDE);
+        return;
+    }
+
+    RECT rcClient = {0};
+    if (!GetClientRect(g_hConsole, &rcClient)) return;
+    POINT ptTopRight = { rcClient.right, rcClient.top };
+    ClientToScreen(g_hConsole, &ptTopRight);
+    const int btnW = 112;
+    const int btnH = 28;
+    const int marginX = 12;
+    const int marginY = 8;
+
+    SetWindowPos(
+        g_hTargetBtnWnd,
+        HWND_TOP,
+        ptTopRight.x - btnW - marginX,
+        ptTopRight.y + marginY,
+        btnW,
+        btnH,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING
+    );
+}
+
+LRESULT CALLBACK TargetBtnWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_TIMER:
+            if (wParam == IDT_TARGET_POSITION) {
+                UpdateTargetButtonPosition();
+                return 0;
+            }
+            break;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hWnd, &ps);
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+
+            COLORREF bgCol = g_bTargetBtnHover ? RGB(72, 58, 86) : RGB(51, 51, 51);
+            COLORREF borderCol = g_bTargetBtnHover ? RGB(140, 118, 165) : RGB(90, 90, 90);
+
+            HBRUSH hBg = CreateSolidBrush(bgCol);
+            FillRect(hdc, &rc, hBg);
+            DeleteObject(hBg);
+
+            HPEN hPen = CreatePen(PS_SOLID, 1, borderCol);
+            HPEN hOldPen = (HPEN)SelectObject(hdc, hPen);
+            HBRUSH hOldBrush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+            SelectObject(hdc, hOldBrush);
+            SelectObject(hdc, hOldPen);
+            DeleteObject(hPen);
+
+            HFONT hFont = CreateFontW(
+                15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
+            );
+            HFONT hOldFont = (HFONT)SelectObject(hdc, hFont);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(255, 255, 255));
+            DrawTextW(hdc, L"Select Target", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, hOldFont);
+            DeleteObject(hFont);
+
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (!g_bTargetBtnHover) {
+                g_bTargetBtnHover = true;
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hWnd, 0 };
+                TrackMouseEvent(&tme);
+                InvalidateRect(hWnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            g_bTargetBtnHover = false;
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            OpenSelectTargetDialog();
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            SetCursor(LoadCursorW(NULL, IDC_HAND));
+            return TRUE;
+        }
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+void CALLBACK ConsoleWinEventProc(
+    HWINEVENTHOOK hWinEventHook,
+    DWORD event,
+    HWND hwnd,
+    LONG idObject,
+    LONG idChild,
+    DWORD dwEventThread,
+    DWORD dwmsEventTime
+) {
+    if (hwnd == g_hConsole && idObject == OBJID_WINDOW &&
+        (event == EVENT_OBJECT_LOCATIONCHANGE ||
+         event == EVENT_SYSTEM_MINIMIZESTART ||
+         event == EVENT_SYSTEM_MINIMIZEEND ||
+         event == EVENT_OBJECT_SHOW ||
+         event == EVENT_OBJECT_HIDE)) {
+        UpdateTargetButtonPosition();
+    }
+}
+
+void CreateTargetButton(HINSTANCE hInstance) {
+    WNDCLASSEXW wc = {0};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = TargetBtnWndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = L"GluTargetBtnClass";
+    RegisterClassExW(&wc);
+
+    g_hTargetBtnWnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"GluTargetBtnClass",
+        L"Select Target",
+        WS_POPUP,
+        0, 0, 112, 28,
+        g_hConsole,
+        NULL,
+        hInstance,
+        NULL
+    );
+
+    if (g_hConsole) {
+        DWORD conPid = 0;
+        GetWindowThreadProcessId(g_hConsole, &conPid);
+        g_hWinEventHook = SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART, EVENT_OBJECT_LOCATIONCHANGE,
+            NULL, ConsoleWinEventProc, conPid, 0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        );
+        // Window-location events are asynchronous. Refresh on the button's
+        // UI thread as well so the overlay stays attached while dragging.
+        SetTimer(g_hTargetBtnWnd, IDT_TARGET_POSITION, 1, NULL);
+    }
+}
+
 /* ─── Show / Hide Console (With Lock Tracking) ───────────────────────────── */
 void ShowConsole(bool show) {
     if (!g_hConsole || !IsWindow(g_hConsole)) return;
@@ -707,11 +933,15 @@ void ShowConsole(bool show) {
         g_bIsLocked = false;
         ShowWindow(g_hConsole, SW_RESTORE);
         SetForegroundWindow(g_hConsole);
+        if (g_hTargetBtnWnd && IsWindow(g_hTargetBtnWnd)) {
+            ShowWindow(g_hTargetBtnWnd, SW_SHOWNOACTIVATE);
+        }
     } else {
         g_bIsLocked = true;
         ShowWindow(g_hConsole, SW_HIDE);
         ShowTrayBalloon(L"glu", L"glu is locked in the background. Double-click tray icon to unlock.");
     }
+    UpdateTargetButtonPosition();
 }
 
 /* ─── Low-Level Mouse Hook (Intercepts clicking 'X' on Console) ──────────── */
@@ -763,6 +993,7 @@ LRESULT CALLBACK TrayHostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
         case WM_TIMER: {
             if (wParam == IDT_HOOK_WATCHDOG && !g_bExiting) {
                 EnsureHooksInstalled();
+                UpdateTargetButtonPosition();
             }
             return 0;
         }
@@ -852,6 +1083,10 @@ void Cleanup() {
     if (g_hKbdHook) {
         UnhookWindowsHookEx(g_hKbdHook);
         g_hKbdHook = NULL;
+    }
+    if (g_hWinEventHook) {
+        UnhookWinEvent(g_hWinEventHook);
+        g_hWinEventHook = NULL;
     }
 
     if (g_bTrayActive) {
