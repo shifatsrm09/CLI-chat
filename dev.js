@@ -82,7 +82,8 @@ let room             = getArgValue("--room") || getArgValue("-r") || "";
 let webSocket        = null;
 let webPingTimer     = null;
 
-const CLIENT_INSTANCE_ID = "cli-" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+const CLIENT_INSTANCE_ID = "cli-" + crypto.createHash("sha256")
+    .update(process.env.GLU_SESSION || crypto.randomBytes(16)).digest("hex").slice(0, 24);
 let usernameTaken    = false;
 
 let connected        = false;
@@ -111,10 +112,49 @@ let incomingFile              = null; // active incoming transfer for progress b
 let targetFilePath           = null;
 let targetWatcher            = null;
 let targetDebounceTimer      = null;
-let targetLastMtime          = 0;
-let targetLastFileHash       = "";
+let targetLastFileHash = "";
 let targetPendingUpdateTimer = null;
 let pendingStartupTarget = null;
+const session = process.env.GLU_SESSION;
+const statePath = session && path.join(require("os").tmpdir(), session + ".json");
+const MAX_FILE = 128 * 1024 * 1024;
+
+function saveSession() {
+    if (!statePath || !rl) return;
+    try {
+        fs.writeFileSync(statePath + ".tmp", JSON.stringify({ username, room, targetFilePath, targetLastFileHash }));
+        fs.renameSync(statePath + ".tmp", statePath);
+    } catch (err) {
+        print("Could not save restart state: " + err.message);
+    }
+}
+
+if (session) {
+    try {
+        const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+        username = state.username;
+        room = state.room;
+        pendingStartupTarget = state.targetFilePath;
+        targetLastFileHash = state.targetLastFileHash;
+    } catch {}
+    // Keep file selections independent of readline, including login and rename prompts.
+    const picker = require("net").createServer(socket => {
+        let file = "";
+        socket.setEncoding("utf16le");
+        socket.on("error", () => {});
+        socket.on("data", chunk => { file += chunk; });
+        socket.on("end", () => {
+            if (!path.isAbsolute(file)) return;
+            if (rl) setTargetFile(file);
+            else {
+                pendingStartupTarget = file;
+                targetLastFileHash = "";
+            }
+        });
+    });
+    picker.on("error", err => console.error("File picker unavailable:", err.message));
+    picker.listen("\\\\.\\pipe\\" + session);
+}
 
 /* ─── Boot Flow ─────────────────────────────────────────────────── */
 
@@ -122,23 +162,10 @@ let pendingStartupTarget = null;
     showHeader();
 
     try {
-        if (!username) {
-            const firstInput = await askQuestion(`${c.bold}Username: ${c.reset}`);
-            // The native Select Target button can be clicked before the
-            // username prompt appears. Preserve that command and ask for the
-            // username instead of treating the command as the handle.
-            if (firstInput.trim().toLowerCase().startsWith("/target ")) {
-                pendingStartupTarget = firstInput.trim().slice(8).trim().replace(/^['"]|['"]$/g, "");
-                username = await askQuestion(`${c.bold}Username: ${c.reset}`);
-            } else {
-                username = firstInput;
-            }
+        while (!username) {
+            username = await askQuestion(`${c.bold}Username: ${c.reset}`);
         }
         username = sanitizeUsername(username);
-        if (!username) {
-            console.log(`${c.red}Username cannot be empty.${c.reset}`);
-            process.exit(1);
-        }
 
         if (!room) {
             const roomInput = await askQuestion(
@@ -162,7 +189,7 @@ let pendingStartupTarget = null;
     if (pendingStartupTarget) {
         const startupTarget = pendingStartupTarget;
         pendingStartupTarget = null;
-        setTargetFile(startupTarget);
+        setTargetFile(startupTarget, targetLastFileHash);
     }
 })();
 
@@ -220,10 +247,7 @@ function startChat() {
 
     rl.on("line", handleInput);
     rl.on("close", () => {
-        if (targetWatcher) {
-            try { targetWatcher.close(); } catch (_) {}
-            targetWatcher = null;
-        }
+        if (targetWatcher) fs.unwatchFile(targetFilePath, targetWatcher);
         if (!quitting) {
             quitting = true;
             cleanupConnection();
@@ -248,7 +272,7 @@ function promptInput(preserveCursor = false) {
 
 function connect(isReconnect = false) {
     if (quitting) return;
-    cleanupConnection();
+    cleanupConnection(isReconnect);
 
     if (!WebSocketClient) {
         print(`${c.red}[Error] WebSocket client module not available. Run: npm install ws${c.reset}`);
@@ -263,6 +287,7 @@ function connect(isReconnect = false) {
         timeoutTimer: null,
     };
     connectionAttempt = attempt;
+    saveSession();
 
     if (!isReconnect) {
         startConnectProgress("Connecting to api.cfat.site…");
@@ -294,7 +319,7 @@ function connect(isReconnect = false) {
 
             connected = true;
             usernameTaken = false;
-            retryCount = 0;
+            attempt.lastReply = Date.now();
             finishConnectProgress();
 
             print(
@@ -304,25 +329,28 @@ function connect(isReconnect = false) {
             );
             promptInput();
 
-            // Setup keepalive ping
-            if (webPingTimer) clearInterval(webPingTimer);
             webPingTimer = setInterval(() => {
-                if (webSocket && webSocket.readyState === 1) {
-                    try {
-                        webSocket.send(JSON.stringify({ type: "ping" }));
-                    } catch (_) {}
+                if (connectionAttempt !== attempt) return;
+                if (Date.now() - attempt.lastReply >= 3 * WEB_PING_INTERVAL_MS) {
+                    handleConnectionDrop(attempt, "Heartbeat timed out");
+                    return;
+                }
+                try {
+                    ws.send(JSON.stringify({ type: "ping" }));
+                } catch (err) {
+                    handleConnectionDrop(attempt, err.message);
                 }
             }, WEB_PING_INTERVAL_MS);
         });
 
         ws.on("message", (data) => {
-            if (connectionAttempt !== attempt && webSocket !== ws) return;
+            if (connectionAttempt !== attempt || webSocket !== ws) return;
             handleWebFrame(attempt, data);
         });
 
         ws.on("close", (code, reason) => {
             if (connectionAttempt === attempt) {
-                const textReason = reason ? reason.toString() : `code ${code}`;
+                const textReason = reason?.length ? reason.toString() : `code ${code}`;
                 if (code === 4003 || usernameTaken) {
                     finishConnectProgress();
                     cleanupConnection();
@@ -356,6 +384,11 @@ function handleWebFrame(attempt, raw) {
 
     // 1. Room State (initial snapshot)
     if (msg.type === "room_state") {
+        if (!attempt.joined) {
+            attempt.joined = true;
+            resumeTransfers();
+            handleTargetFileUpdate();
+        }
         roomUsers.clear();
         roomUsers.add(username);
         if (Array.isArray(msg.users)) {
@@ -422,6 +455,8 @@ function handleWebFrame(attempt, raw) {
 
     // 5. Pong Keepalive response
     if (msg.type === "pong") {
+        attempt.lastReply = Date.now();
+        retryCount = 0;
         return;
     }
 
@@ -500,24 +535,21 @@ function handleWebActionPayload(msg) {
 
             if (!id || !sender || sender.toLowerCase() === username.toLowerCase()) break;
 
-            // Silence auto-sync watcher while downloading this targeted file
-            const targetResolved = targetFilePath ? path.resolve(targetFilePath) : null;
-            const offerResolved = path.resolve(process.cwd(), safeFilename(filename));
-            if (targetResolved && targetResolved === offerResolved) {
-                if (targetDebounceTimer) {
-                    clearTimeout(targetDebounceTimer);
-                    targetDebounceTimer = null;
-                }
-            }
-
+            if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE ||
+                !Number.isInteger(chunks) || chunks < 0 || chunks > 32768 ||
+                (chunks === 0 && size !== 0)) break;
             const existing = incomingTransfers.get(id);
-            if (existing && existing.finalized) break;
+            if (existing) {
+                if (existing.from === sender) sendWebAction({ action: "file_accept", to: sender, id });
+                break;
+            }
 
             const transfer = {
                 backend: "web",
                 from: sender,
                 id,
                 filename,
+                target: targetFilePath,
                 size,
                 compressed,
                 totalChunks: chunks,
@@ -569,7 +601,9 @@ function handleWebActionPayload(msg) {
             const missingList = msg.missing.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < totalChunks);
             let mIdx = 0;
 
+            const retryAttempt = connectionAttempt;
             function sendNextRetryChunk() {
+                if (retryAttempt !== connectionAttempt) return;
                 if (!connected || mIdx >= missingList.length) {
                     sendWebAction({
                         action: "file_done",
@@ -611,6 +645,13 @@ function handleWebActionPayload(msg) {
             if (transfer.chunks[idx] !== null) break; // duplicate chunk
 
             const chunkBuf = Buffer.from(b64, "base64");
+            if (transfer.receivedEncodedBytes + chunkBuf.length > MAX_FILE) {
+                clearTimeout(transfer.watchdogTimer);
+                incomingTransfers.delete(transfer.id);
+                if (incomingFile === transfer) incomingFile = null;
+                break;
+            }
+            transfer.retryCount = 0;
             transfer.chunks[idx] = chunkBuf;
             transfer.receivedChunks++;
             transfer.receivedEncodedBytes += chunkBuf.length;
@@ -670,25 +711,14 @@ function sendWebAction(payload) {
 }
 
 function handleConnectionDrop(attempt, reason) {
-    if (attempt && attempt.dropHandled) return;
-    if (attempt) attempt.dropHandled = true;
-    if (attempt && attempt.timeoutTimer) {
-        clearTimeout(attempt.timeoutTimer);
-        attempt.timeoutTimer = null;
-    }
-
-    if (connectionAttempt === attempt) {
-        connectionAttempt = null;
-    }
-
+    if (!attempt || attempt !== connectionAttempt) return;
     const wasConnected = connected;
-    cleanupConnection();
+    cleanupConnection(true);
 
     if (quitting) return;
 
     if (wasConnected) {
         print(`${c.yellow}[System] Disconnected (${reason}). Reconnecting…${c.reset}`);
-        retryCount = 0;
     } else {
         finishConnectProgress();
         print(`${c.yellow}[System] Connection issue (${reason}). Retrying…${c.reset}`);
@@ -699,7 +729,10 @@ function handleConnectionDrop(attempt, reason) {
     reconnectTimer = setTimeout(() => connect(true), delay);
 }
 
-function cleanupConnection() {
+function cleanupConnection(retrying = false) {
+    clearTimeout(connectionAttempt?.timeoutTimer);
+    connectionAttempt = null;
+    pauseTransfers(retrying);
     connected = false;
 
     if (webPingTimer) {
@@ -717,8 +750,9 @@ function cleanupConnection() {
 
     if (webSocket) {
         try {
-            webSocket.removeAllListeners();
-            webSocket.close();
+            // ws emits an asynchronous error when aborting a handshake.
+            // Leave the guarded error listener attached until the socket closes.
+            if (webSocket.readyState !== 3) webSocket.terminate();
         } catch (_) {}
         webSocket = null;
     }
@@ -737,10 +771,6 @@ function handleInput(line) {
 
     if (input === "/quit" || input === "/exit") {
         quitting = true;
-        if (targetWatcher) {
-            try { targetWatcher.close(); } catch (_) {}
-            targetWatcher = null;
-        }
         if (outgoingFile?.acceptedBy) {
             sendWebAction({ action: "file_cancel", to: outgoingFile.acceptedBy, id: outgoingFile.id });
         }
@@ -788,6 +818,7 @@ function handleInput(line) {
             print(`${c.red}[Error] Not connected.${c.reset}`);
             return;
         }
+        if (room !== targetRoom && targetFilePath) setTargetFile("off");
         room = targetRoom;
         roomUsers.clear();
         roomUsers.add(username);
@@ -851,142 +882,68 @@ function handleInput(line) {
         print(`${c.red}[Error] Not connected to api.cfat.site.${c.reset}`);
         return;
     }
-    webSocket.send(JSON.stringify({ type: "chat", text: input }));
+    try {
+        webSocket.send(JSON.stringify({ type: "chat", text: input }));
+    } catch (err) {
+        handleConnectionDrop(connectionAttempt, err.message);
+    }
     promptInput();
 }
 
 /* ─── Target File Auto-Sync Watcher ────────────────────────────── */
 
-function setTargetFile(filepath) {
-    if (!filepath || filepath === "off" || filepath === "clear" || filepath === "stop") {
-        if (targetWatcher) {
-            try { targetWatcher.close(); } catch (_) {}
-            targetWatcher = null;
+function setTargetFile(filepath, previousHash = "") {
+    const disable = !filepath || ["off", "clear", "stop"].includes(filepath);
+    const resolved = disable ? null : path.resolve(filepath);
+    let hash = "";
+    let watcher = null;
+    if (resolved) {
+        try {
+            const stat = fs.statSync(resolved);
+            if (!stat.isFile() || stat.size > MAX_FILE) throw Error("Choose a regular file up to 128 MiB");
+            hash = previousHash || crypto.createHash("sha256").update(fs.readFileSync(resolved)).digest("hex");
+            // Follow the pathname even when an editor replaces the file on save.
+            watcher = () => {
+                if (targetWatcher !== watcher) return;
+                clearTimeout(targetDebounceTimer);
+                targetDebounceTimer = setTimeout(handleTargetFileUpdate, 200);
+            };
+            fs.watchFile(resolved, { interval: 400 }, watcher);
+        } catch (err) {
+            print("[Target Error] " + err.message);
+            return;
         }
-        if (targetDebounceTimer) {
-            clearTimeout(targetDebounceTimer);
-            targetDebounceTimer = null;
-        }
-        targetFilePath = null;
-        targetLastMtime = 0;
-        print(`${c.yellow}[Target] Auto-sync disabled.${c.reset}`);
-        return;
     }
-
-    const resolved = path.resolve(process.cwd(), filepath);
-
-    if (!fs.existsSync(resolved)) {
-        print(`${c.red}[Target Error] File not found: ${resolved}${c.reset}`);
-        return;
-    }
-
-    const stat = fs.statSync(resolved);
-    if (stat.isDirectory()) {
-        print(`${c.red}[Target Error] Cannot target a directory. Specify a regular file.${c.reset}`);
-        return;
-    }
-
-    if (targetWatcher) {
-        try { targetWatcher.close(); } catch (_) {}
-        targetWatcher = null;
-    }
-    if (targetDebounceTimer) {
-        clearTimeout(targetDebounceTimer);
-        targetDebounceTimer = null;
-    }
-
+    if (targetWatcher) fs.unwatchFile(targetFilePath, targetWatcher);
+    clearTimeout(targetDebounceTimer);
+    clearTimeout(targetPendingUpdateTimer);
+    targetPendingUpdateTimer = null;
+    targetWatcher = watcher;
     targetFilePath = resolved;
-    targetLastMtime = stat.mtimeMs;
-
-    try {
-        targetWatcher = fs.watch(targetFilePath, (eventType) => {
-            if (eventType === "change" || eventType === "rename") {
-                if (targetDebounceTimer) clearTimeout(targetDebounceTimer);
-                targetDebounceTimer = setTimeout(() => {
-                    handleTargetFileUpdate();
-                }, 250);
-            }
-        });
-
-        targetWatcher.on("error", (err) => {
-            print(`${c.red}[Target Watcher Error] ${err.message}${c.reset}`);
-        });
-
-        print(`${c.green}[Target] Watching:${c.reset} ${c.bold}${path.basename(targetFilePath)}${c.reset} ${c.gray}(${targetFilePath})${c.reset}`);
-        print(`${c.gray}Whenever this file is saved, it will be automatically sent to the room.${c.reset}`);
-    } catch (err) {
-        print(`${c.red}[Target Error] Failed to watch file: ${err.message}${c.reset}`);
-    }
+    targetLastFileHash = hash;
+    saveSession();
+    print(resolved ? "[Target] Watching: " + resolved : "[Target] Auto-sync disabled.");
 }
 
 function handleTargetFileUpdate() {
-    if (!targetFilePath || !connected) return;
-
-    if (!fs.existsSync(targetFilePath)) {
-        if (targetPendingUpdateTimer) clearTimeout(targetPendingUpdateTimer);
-        targetPendingUpdateTimer = setTimeout(() => {
-            if (fs.existsSync(targetFilePath)) {
-                handleTargetFileUpdate();
-            }
-        }, 120);
-        return;
-    }
-
+    if (!targetFilePath || !connected || !connectionAttempt?.joined) return;
+    clearTimeout(targetPendingUpdateTimer);
+    targetPendingUpdateTimer = null;
     if (outgoingFile) {
-        if (targetPendingUpdateTimer) clearTimeout(targetPendingUpdateTimer);
-        targetPendingUpdateTimer = setTimeout(handleTargetFileUpdate, 300);
+        targetPendingUpdateTimer = setTimeout(handleTargetFileUpdate, 500);
         return;
     }
-
     try {
-        let stat = fs.statSync(targetFilePath);
-        if (!stat.isFile()) return;
-
-        // If editor temporarily truncated file to 0 bytes during atomic save, wait 60ms
-        if (stat.size === 0) {
-            setTimeout(() => {
-                try {
-                    const reStat = fs.statSync(targetFilePath);
-                    if (reStat.size > 0 || stat.mtimeMs > targetLastMtime) {
-                        handleTargetFileUpdate();
-                    }
-                } catch (_) {}
-            }, 60);
-            return;
-        }
-
-        if (stat.mtimeMs <= targetLastMtime) return;
-
+        const stat = fs.statSync(targetFilePath);
+        if (!stat.isFile() || stat.size > MAX_FILE) return;
         const raw = fs.readFileSync(targetFilePath);
-        const currentHash = crypto.createHash("sha256").update(raw).digest("hex");
-        if (currentHash === targetLastFileHash) {
-            targetLastMtime = stat.mtimeMs;
-            return; // Exact same content, suppress echo
-        }
-
-        targetLastMtime = stat.mtimeMs;
-        targetLastFileHash = currentHash;
-
-        // Re-attach watcher in case editor used atomic rename/replacement
-        if (targetWatcher) {
-            try { targetWatcher.close(); } catch (_) {}
-            targetWatcher = null;
-        }
-        try {
-            targetWatcher = fs.watch(targetFilePath, (eventType) => {
-                if (eventType === "change" || eventType === "rename") {
-                    if (targetDebounceTimer) clearTimeout(targetDebounceTimer);
-                    targetDebounceTimer = setTimeout(() => {
-                        handleTargetFileUpdate();
-                    }, 200);
-                }
-            });
-        } catch (_) {}
-
-        print(`\n${c.cyan}[Auto-sync] ${path.basename(targetFilePath)} updated (${humanSize(stat.size)}) — sending to room…${c.reset}`);
-        sendFile(targetFilePath);
+        const hash = crypto.createHash("sha256").update(raw).digest("hex");
+        if (hash === targetLastFileHash) return;
+        sendWebFile(targetFilePath, stat, raw, hash);
     } catch (err) {
-        // Ignore momentary locks while editor is flushing
+        if (["EBUSY", "EPERM", "EACCES"].includes(err.code)) {
+            targetPendingUpdateTimer = setTimeout(handleTargetFileUpdate, 1000);
+        }
     }
 }
 
@@ -1003,7 +960,9 @@ function sendFile(filepath) {
         return;
     }
 
-    const stat = fs.statSync(filepath);
+    let stat;
+    try { stat = fs.statSync(filepath); }
+    catch (err) { return print(err.message); }
 
     if (stat.isDirectory()) {
         print(`${c.red}Folder sharing is disabled. Only regular files can be sent.${c.reset}`);
@@ -1018,10 +977,11 @@ function sendFile(filepath) {
     sendWebFile(filepath, stat);
 }
 
-function sendWebFile(filepath, stat) {
+function sendWebFile(filepath, stat, data, targetHash) {
     try {
         const filename = path.basename(filepath);
-        const rawBuffer = fs.readFileSync(filepath);
+        if (stat.size > MAX_FILE) throw Error("File exceeds 128 MiB");
+        const rawBuffer = data || fs.readFileSync(filepath);
         const deflated = zlib.deflateRawSync(rawBuffer);
         const useCompressed = deflated.length < rawBuffer.length;
         const payloadBuffer = useCompressed ? deflated : rawBuffer;
@@ -1034,7 +994,9 @@ function sendWebFile(filepath, stat) {
             backend: "web",
             id: transferId,
             filename,
-            size: stat.size,
+            size: rawBuffer.length,
+            targetHash,
+            filepath,
             payloadBuffer,
             compressed: useCompressed,
             totalChunks,
@@ -1046,26 +1008,48 @@ function sendWebFile(filepath, stat) {
         outgoingTransfers.set(transferId, transfer);
         outgoingFile = transfer;
 
-        // 1. Broadcast file_offer to entire room
-        sendWebAction({
-            action: "file_offer",
-            id: transferId,
-            filename,
-            size: stat.size,
-            compressed: useCompressed ? 1 : 0,
-            totalChunks,
-            excludeSelf: true,
-        });
-
-        print(`${c.cyan}Sending ${filename} (${humanSize(stat.size)}) to room…${c.reset}`);
-
-        // 2. Wait 150ms for peers to register transfer, then stream broadcast chunks
-        transfer.timer = setTimeout(() => {
-            transmitWebFile(transfer);
-        }, 150);
+        offerFile(transfer);
     } catch (err) {
-        print(`${c.red}Failed to prepare file transfer: ${err.message}${c.reset}`);
+        print("Failed to prepare file transfer: " + err.message);
     }
+}
+
+function offerFile(transfer) {
+    const { id, filename, size, compressed, totalChunks } = transfer;
+    if (!sendWebAction({ action: "file_offer", id, filename, size, compressed: +compressed,
+                         totalChunks, excludeSelf: true })) {
+        handleConnectionDrop(connectionAttempt, "File offer failed");
+        return;
+    }
+    print("Sending " + filename + " to room…");
+    transfer.timer = setTimeout(() => transmitWebFile(transfer), 150);
+}
+
+function pauseTransfers(retrying) {
+    for (const transfer of outgoingTransfers.values()) {
+        clearTimeout(transfer.timer);
+        transfer.isTransmitting = false;
+    }
+    for (const transfer of incomingTransfers.values()) clearTimeout(transfer.watchdogTimer);
+    if (!retrying) {
+        outgoingTransfers.clear();
+        recentOutgoingTransfers.clear();
+        incomingTransfers.clear();
+        outgoingFile = incomingFile = null;
+    }
+}
+
+function resumeTransfers() {
+    for (const transfer of outgoingTransfers.values()) {
+        if (transfer.targetHash) {
+            // Re-read the latest selected file after reconnecting.
+            outgoingTransfers.delete(transfer.id);
+            if (outgoingFile === transfer) outgoingFile = null;
+        } else {
+            offerFile(transfer);
+        }
+    }
+    for (const transfer of incomingTransfers.values()) requestMissingChunks(transfer);
 }
 
 function transmitWebFile(transfer) {
@@ -1076,20 +1060,15 @@ function transmitWebFile(transfer) {
     const totalChunks = transfer.totalChunks;
     let chunkIndex = 0;
 
-    if (totalChunks === 0) {
-        sendWebAction({ action: "file_done", id: transfer.id, totalChunks: 0, excludeSelf: true });
-        print(`${c.green}✓ File sent: ${transfer.filename}${c.reset}`);
-        scheduleOutgoingPruning(transfer.id);
-        if (outgoingFile === transfer) outgoingFile = null;
-        return;
-    }
-
     function sendNextChunk() {
         if (!connected || !outgoingTransfers.has(transfer.id)) return;
 
         if (chunkIndex >= totalChunks) {
             clearProgress();
-            sendWebAction({ action: "file_done", id: transfer.id, totalChunks, excludeSelf: true });
+            if (!sendWebAction({ action: "file_done", id: transfer.id, totalChunks, excludeSelf: true })) {
+                handleConnectionDrop(connectionAttempt, "File completion interrupted");
+                return;
+            }
             print(`${c.green}✓ File sent: ${transfer.filename}${c.reset}`);
             scheduleOutgoingPruning(transfer.id);
             if (outgoingFile === transfer) outgoingFile = null;
@@ -1104,8 +1083,7 @@ function transmitWebFile(transfer) {
         const start = chunkIndex * WEB_FILE_SLICE;
         const slice = payload.subarray(start, start + WEB_FILE_SLICE);
 
-        // Broadcast chunk to entire room (no "to", excludeSelf: true)
-        sendWebAction({
+        if (!sendWebAction({
             action: "file_chunk",
             id: transfer.id,
             i: chunkIndex,
@@ -1115,7 +1093,10 @@ function transmitWebFile(transfer) {
             d: slice.toString("base64"),
             data: slice.toString("base64"),
             excludeSelf: true,
-        });
+        })) {
+            handleConnectionDrop(connectionAttempt, "File transfer interrupted");
+            return;
+        }
 
         chunkIndex++;
         const approxRawSent = Math.min(transfer.size, Math.round((chunkIndex / totalChunks) * transfer.size));
@@ -1130,6 +1111,11 @@ function transmitWebFile(transfer) {
 function scheduleOutgoingPruning(id) {
     const transfer = outgoingTransfers.get(id);
     if (transfer) {
+        outgoingTransfers.delete(id);
+        if (transfer.targetHash && transfer.filepath === targetFilePath) {
+            targetLastFileHash = transfer.targetHash;
+            saveSession();
+        }
         recentOutgoingTransfers.set(id, transfer);
     }
     setTimeout(() => {
@@ -1193,33 +1179,17 @@ function finalizeIncomingTransfer(transfer) {
             ? Buffer.concat(transfer.chunks.map((c) => c || Buffer.alloc(0)))
             : Buffer.alloc(0);
         const fileBuffer = transfer.compressed
-            ? zlib.inflateRawSync(combined)
+            ? zlib.inflateRawSync(combined, { maxOutputLength: MAX_FILE })
             : combined;
-        const fallbackSavePath = safeFilename(transfer.filename);
-        // A target is an absolute path chosen by the user. When the incoming
-        // file has the same basename, update that exact file instead of
-        // saving a second copy beside the GLU executable.
-        const targetMatches = targetFilePath &&
-            path.basename(targetFilePath).toLowerCase() ===
-            path.basename(transfer.filename).toLowerCase();
-        const savePath = targetMatches ? targetFilePath : fallbackSavePath;
-        const resolvedSavePath = path.resolve(savePath);
-
-        // If incoming file is our target file, record its hash to suppress watcher echo
-        if (targetFilePath && path.resolve(targetFilePath) === resolvedSavePath) {
-            targetLastFileHash = crypto.createHash("sha256").update(fileBuffer).digest("hex");
-            if (targetDebounceTimer) {
-                clearTimeout(targetDebounceTimer);
-                targetDebounceTimer = null;
-            }
-        }
-
+        if (fileBuffer.length !== transfer.size) throw Error("Incomplete file");
+        const targetMatches = targetFilePath && transfer.target === targetFilePath &&
+            path.basename(targetFilePath).toLowerCase() === transfer.filename.toLowerCase();
+        const savePath = targetMatches ? targetFilePath : safeFilename(transfer.filename);
         fs.writeFileSync(savePath, fileBuffer);
-
-        if (targetFilePath && path.resolve(targetFilePath) === resolvedSavePath) {
-            try {
-                targetLastMtime = fs.statSync(resolvedSavePath).mtimeMs;
-            } catch (_) {}
+        if (targetMatches) {
+            targetLastFileHash = crypto.createHash("sha256").update(fileBuffer).digest("hex");
+            clearTimeout(targetDebounceTimer);
+            saveSession();
         }
         print(`${c.green}✓ File saved: ${savePath} (${humanSize(fileBuffer.length)})${c.reset}`);
     } catch (err) {

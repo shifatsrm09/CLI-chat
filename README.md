@@ -56,12 +56,12 @@ Grab the latest standalone binary from [GitHub Releases](https://github.com/shif
 .\glu.exe
 
 # Windows standalone terminal client
-.\client-win.exe
+.\dev.exe
 # or dev client
 .\dev.exe
 
 # Linux standalone terminal client
-chmod +x client && ./client
+chmod +x dev-linux && ./dev-linux
 ```
 
 ### Run from Source (Node.js)
@@ -82,7 +82,7 @@ npm run gui
 Non-interactive startup with command-line flags:
 
 ```powershell
-node client.js --server web_server --user alice --room 6767
+node dev.js --user alice --room 6767
 ```
 
 ---
@@ -119,6 +119,6 @@ node client.js --server web_server --user alice --room 6767
 | Platform | Executable | Status |
 |:---|:---|:---|
 | Windows x64 (GLU + Tray) | `glu.exe` | ✅ Available |
-| Windows x64 (CLI) | `client-win.exe`, `dev.exe` | ✅ Available |
-| Linux x64 (CLI) | `client`, `dev-linux` | ✅ Available |
+| Windows x64 (CLI) | `dev.exe` | ✅ Available |
+| Linux x64 (CLI) | `dev-linux` | ✅ Available |
 | Web Browser | [chat.cfat.site](https://chat.cfat.site) | ✅ Live |

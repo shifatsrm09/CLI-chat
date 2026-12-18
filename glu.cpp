@@ -58,11 +58,13 @@ static bool             g_bCloseMouseDown   = false;
 static HANDLE           g_hSingleMutex      = NULL;
 
 static HANDLE           g_hChildProcess     = NULL;
-static HANDLE           g_hWaitThread       = NULL;
+static std::wstring g_engineCommand, g_engineDirectory, g_session;
+static ULONGLONG g_startedAt = 0, g_restartAt = 0;
+static DWORD g_restartDelay = 1000;
 static HWND             g_hTargetBtnWnd     = NULL;
 static HWINEVENTHOOK    g_hWinEventHook     = NULL;
 static bool             g_bTargetBtnHover   = false;
-static std::wstring     g_szSelectedTarget;
+
 
 /* ─── Security PIN State ─────────────────────────────────────────────────── */
 static const wchar_t*   GLU_PIN_CODE        = L"CFAT";
@@ -79,7 +81,7 @@ LRESULT CALLBACK PinDialogWndProc(HWND, UINT, WPARAM, LPARAM);
 LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
 BOOL WINAPI ConsoleCtrlHandler(DWORD dwCtrlType);
-DWORD WINAPI ChildWatcherThread(LPVOID);
+void CheckEngine();
 bool PromptForPin(HWND hParent);
 void ShowConsole(bool show);
 void ShowTrayBalloon(const std::wstring& title, const std::wstring& msg);
@@ -185,15 +187,40 @@ std::wstring ResolveOrExtractEngine(HINSTANCE hInstance, const std::wstring& app
     return L"";
 }
 
-/* ─── Child Watcher Thread ───────────────────────────────────────────────── */
-DWORD WINAPI ChildWatcherThread(LPVOID) {
+static bool StartEngine() {
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    std::vector<wchar_t> command(g_engineCommand.begin(), g_engineCommand.end());
+    command.push_back(0);
+    if (!CreateProcessW(NULL, command.data(), NULL, NULL, TRUE, 0, NULL,
+                        g_engineDirectory.c_str(), &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    g_hChildProcess = pi.hProcess;
+    g_startedAt = GetTickCount64();
+    return true;
+}
+
+// Run on the host message thread so shutdown and restart cannot race.
+void CheckEngine() {
+    const ULONGLONG now = GetTickCount64();
+    if (g_bExiting || g_engineCommand.empty()) return;
     if (g_hChildProcess) {
-        WaitForSingleObject(g_hChildProcess, INFINITE);
+        if (WaitForSingleObject(g_hChildProcess, 0) != WAIT_OBJECT_0) return;
+        DWORD code = 1;
+        GetExitCodeProcess(g_hChildProcess, &code);
+        CloseHandle(g_hChildProcess);
+        g_hChildProcess = NULL;
+        if (code == 0 || code == 0xC000013A) {
+            g_bExiting = true;
+            PostMessageW(g_hWndHost, WM_CLOSE, 0, 0);
+            return;
+        }
+        if (now - g_startedAt > 60000) g_restartDelay = 1000;
+    } else {
+        if (now < g_restartAt || StartEngine()) return;
     }
-    if (!g_bExiting && g_hWndHost) {
-        PostMessageW(g_hWndHost, WM_CLOSE, 0, 0);
-    }
-    return 0;
+    g_restartAt = now + g_restartDelay;
+    if (g_restartDelay < 15000) g_restartDelay = g_restartDelay >= 8000 ? 15000 : g_restartDelay * 2;
 }
 
 /* ─── Console Control Handler (Kernel-Level Close Trap) ─────────────────── */
@@ -655,40 +682,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         targetCmd += L" " + cmdArgs;
     }
 
-    // 8. Spawn child process attached directly to this console
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi = {0};
-
-    std::vector<wchar_t> cmdBuf(targetCmd.begin(), targetCmd.end());
-    cmdBuf.push_back(L'\0');
-
-    BOOL success = CreateProcessW(
-        NULL,
-        cmdBuf.data(),
-        NULL,
-        NULL,
-        TRUE,
-        0,
-        NULL,
-        appDir.c_str(),
-        &si,
-        &pi
-    );
-
-    if (!success) {
-        DWORD err = GetLastError();
-        wchar_t errMsg[512];
-        swprintf_s(errMsg, 512, L"Failed to start GLU engine:\n%s\n\nWindows Error Code: %lu", targetCmd.c_str(), err);
-        MessageBoxW(NULL, errMsg, L"GLU - Launch Error", MB_ICONERROR | MB_OK);
+    GUID id = {};
+    wchar_t sessionId[40] = {};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, sessionId, 40)) {
         Cleanup();
         return 1;
     }
-
-    g_hChildProcess = pi.hProcess;
-    CloseHandle(pi.hThread);
-
-    // 9. Background thread waits for child to exit
-    g_hWaitThread = CreateThread(NULL, 0, ChildWatcherThread, NULL, 0, NULL);
+    g_session = std::wstring(L"glu-") + sessionId;
+    SetEnvironmentVariableW(L"GLU_SESSION", g_session.c_str());
+    g_engineDirectory = appDir;
+    g_engineCommand = targetCmd;
+    if (!StartEngine()) {
+        g_engineCommand.clear();
+        MessageBoxW(NULL, L"Could not start the chat engine.", L"GLU", MB_ICONERROR);
+        Cleanup();
+        return 1;
+    }
 
     // 10. Initial PIN Security Check: Requires "CFAT" before revealing interface
     if (!PromptForPin(NULL)) {
@@ -712,31 +721,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 }
 
 /* ─── Select Target File Dialog (Defaults to Downloads Folder) ──────────── */
-static void InjectTextToConsole(const std::wstring& text) {
-    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-    if (hIn == INVALID_HANDLE_VALUE || !hIn) return;
-
-    std::vector<INPUT_RECORD> records;
-    records.reserve(text.size() * 2);
-    for (wchar_t ch : text) {
-        INPUT_RECORD recDown = {};
-        recDown.EventType = KEY_EVENT;
-        recDown.Event.KeyEvent.bKeyDown = TRUE;
-        recDown.Event.KeyEvent.wRepeatCount = 1;
-        recDown.Event.KeyEvent.uChar.UnicodeChar = ch;
-        records.push_back(recDown);
-
-        INPUT_RECORD recUp = recDown;
-        recUp.Event.KeyEvent.bKeyDown = FALSE;
-        records.push_back(recUp);
-    }
-
-    if (!records.empty()) {
-        DWORD written = 0;
-        WriteConsoleInputW(hIn, records.data(), (DWORD)records.size(), &written);
-    }
-}
-
 void OpenSelectTargetDialog() {
     wchar_t szFile[MAX_PATH * 2] = {0};
     PWSTR pszDownloads = NULL;
@@ -760,11 +744,18 @@ void OpenSelectTargetDialog() {
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
     if (GetOpenFileNameW(&ofn)) {
-        g_szSelectedTarget = szFile;
-        // Feed the same command a user would type, including Enter. The
-        // previous code only inserted the path, so the client never ran it.
-        std::wstring command = L"/target \"" + g_szSelectedTarget + L"\"\r";
-        InjectTextToConsole(command);
+        const std::wstring pipe = L"\\\\.\\pipe\\" + g_session;
+        HANDLE picker = CreateFileW(pipe.c_str(), GENERIC_WRITE, 0, NULL,
+                                    OPEN_EXISTING, 0, NULL);
+        const DWORD bytes = (DWORD)(wcslen(szFile) * sizeof(wchar_t));
+        DWORD sent = 0;
+        if (picker != INVALID_HANDLE_VALUE) {
+            WriteFile(picker, szFile, bytes, &sent, NULL);
+            CloseHandle(picker);
+        }
+        if (sent != bytes)
+            MessageBoxW(g_hConsole, L"Chat is restarting. Please select the file again.",
+                        L"Select Target", MB_OK | MB_ICONINFORMATION);
     }
 
     if (g_hConsole && IsWindow(g_hConsole)) {
@@ -996,6 +987,7 @@ LRESULT CALLBACK TrayHostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
     switch (msg) {
         case WM_TIMER: {
             if (wParam == IDT_HOOK_WATCHDOG && !g_bExiting) {
+                CheckEngine();
                 EnsureHooksInstalled();
                 UpdateTargetButtonPosition();
             }
@@ -1106,10 +1098,14 @@ void Cleanup() {
         g_hChildProcess = NULL;
     }
 
-    if (g_hWaitThread) {
-        WaitForSingleObject(g_hWaitThread, 500);
-        CloseHandle(g_hWaitThread);
-        g_hWaitThread = NULL;
+    if (!g_session.empty()) {
+        wchar_t temp[MAX_PATH + 1] = {};
+        DWORD len = GetTempPathW(MAX_PATH, temp);
+        if (len && len < MAX_PATH) {
+            std::wstring state = std::wstring(temp) + g_session + L".json";
+            DeleteFileW(state.c_str());
+            DeleteFileW((state + L".tmp").c_str());
+        }
     }
 
     if (g_hConsole) {
