@@ -301,6 +301,19 @@ wss.on("connection", (ws, request) => {
     }
   }
 
+  const active = Array.from(roomData.clients).filter(c => c.ws.readyState === 1);
+  if (game === "chat" || active.some(c => c.game === "chat")) {
+    const full = active.length >= 2;
+    const secondWeb = clientId.startsWith("web-") && active.some(c => c.clientId?.startsWith("web-"));
+    if (full || secondWeb) {
+      const error = full ? "Room full (2 people maximum)" : "Only one web client per room. Join with GLU.";
+      const rejection = { type: "error", code: full ? "ROOM_FULL" : "WEB_LIMIT", error };
+      ws.send(JSON.stringify(rejection));
+      ws.close(full ? 4004 : 4005, error);
+      return;
+    }
+  }
+
   const clientInfo = {
     ws,
     clientId,

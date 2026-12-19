@@ -342,6 +342,12 @@ function connectWebSocket() {
       pingTimer = null;
     }
 
+    if (event.code === 4004 || event.code === 4005) {
+      leaveRoom();
+      showToast(event.code === 4004 ? "Room full (2 people maximum)" : "Only one web client per room. Join with GLU.");
+      elements.joinRoomInput.focus();
+      return;
+    }
     if (event.code === 4003 || state.usernameTaken) {
       state.reconnectAttempts = 0;
       setStatus("offline", "Handle Taken");

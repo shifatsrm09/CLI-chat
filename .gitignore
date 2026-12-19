@@ -12,3 +12,4 @@ gui.exe
 glu.exe
 build
 build/
+.glu-build/

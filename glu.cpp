@@ -7,8 +7,30 @@
 #define _UNICODE
 #endif
 
+#define NOMINMAX
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winhttp.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <json.hpp>
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#include <miniz.h>
 #include <shellapi.h>
 #include <commdlg.h>
 #include <shlobj.h>
@@ -26,13 +48,13 @@
 #define IDT_WRONG_FLASH 6001
 
 #define WM_APP_TRAY        (WM_APP + 1)
-#define IDR_EMBEDDED_DEV   101
+
 
 /* ─── Global State ───────────────────────────────────────────────────────── */
 static HINSTANCE        g_hInstance         = NULL;
 static HWND             g_hWndHost          = NULL; // Message-only window for Tray
 static HWND g_hConsole = NULL, g_edit = NULL, g_history = NULL;
-static HANDLE g_input = NULL, g_output = NULL;
+
 static HBRUSH g_background = NULL;
 static HFONT g_font = NULL;
 static NOTIFYICONDATAW  g_nid               = {0};
@@ -41,10 +63,6 @@ static bool             g_bExiting          = false;
 
 static HANDLE           g_hSingleMutex      = NULL;
 
-static HANDLE           g_hChildProcess     = NULL;
-static std::wstring g_engineCommand, g_engineDirectory, g_session;
-static ULONGLONG g_startedAt = 0, g_restartAt = 0;
-static DWORD g_restartDelay = 1000;
 static HWND             g_hTargetBtnWnd     = NULL;
 
 /* ─── Security PIN State ─────────────────────────────────────────────────── */
@@ -59,139 +77,13 @@ static bool             g_bWrongFlash       = false;
 /* ─── Forward Declarations ───────────────────────────────────────────────── */
 LRESULT CALLBACK TrayHostWndProc(HWND, UINT, WPARAM, LPARAM);
 LRESULT CALLBACK PinDialogWndProc(HWND, UINT, WPARAM, LPARAM);
-void CheckEngine();
+
 bool PromptForPin(HWND hParent);
 void ShowConsole(bool show);
 void ShowTrayBalloon(const std::wstring& title, const std::wstring& msg);
 
 void Cleanup();
-bool FileExists(const std::wstring& path);
-std::wstring ResolveOrExtractEngine(HINSTANCE hInstance, const std::wstring& appDir);
-bool ExtractResourceToFile(HINSTANCE hInstance, int resId, const std::wstring& destPath);
 void OpenSelectTargetDialog();
-
-/* ─── Helper: File Existence Check ───────────────────────────────────────── */
-bool FileExists(const std::wstring& path) {
-    DWORD attr = GetFileAttributesW(path.c_str());
-    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
-}
-
-/* ─── Helper: Extract Resource to File ───────────────────────────────────── */
-bool ExtractResourceToFile(HINSTANCE hInstance, int resId, const std::wstring& destPath) {
-    HRSRC hRes = FindResourceW(hInstance, MAKEINTRESOURCEW(resId), RT_RCDATA);
-    if (!hRes) return false;
-
-    HGLOBAL hLoaded = LoadResource(hInstance, hRes);
-    if (!hLoaded) return false;
-
-    DWORD resSize = SizeofResource(hInstance, hRes);
-    void* pData = LockResource(hLoaded);
-    if (!pData || resSize == 0) return false;
-
-    // Fast check: if existing file matches exact resource size, avoid re-writing
-    HANDLE hExisting = CreateFileW(destPath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (hExisting != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER fSize;
-        if (GetFileSizeEx(hExisting, &fSize) && (DWORD)fSize.QuadPart == resSize) {
-            CloseHandle(hExisting);
-            return true;
-        }
-        CloseHandle(hExisting);
-    }
-
-    HANDLE hOut = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hOut == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    DWORD written = 0;
-    BOOL ok = WriteFile(hOut, pData, resSize, &written, NULL);
-    CloseHandle(hOut);
-
-    return (ok && written == resSize);
-}
-
-/* ─── Helper: Resolve Engine or Extract Embedded Payload ─────────────────── */
-std::wstring ResolveOrExtractEngine(HINSTANCE hInstance, const std::wstring& appDir) {
-    // 1. Companion dev.exe next to glu.exe
-    if (FileExists(appDir + L"dev.exe")) {
-        return L"\"" + appDir + L"dev.exe\"";
-    }
-
-    // 2. dev.exe in build/ folder
-    if (FileExists(appDir + L"build\\dev.exe")) {
-        return L"\"" + appDir + L"build\\dev.exe\"";
-    }
-
-    // 3. Extract embedded payload to %LOCALAPPDATA%\cli-chat\dev.exe
-    wchar_t localApp[MAX_PATH] = {0};
-    if (GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH) > 0) {
-        std::wstring cacheDir = std::wstring(localApp) + L"\\cli-chat";
-        CreateDirectoryW(cacheDir.c_str(), NULL);
-        std::wstring cachePath = cacheDir + L"\\dev.exe";
-        if (ExtractResourceToFile(hInstance, IDR_EMBEDDED_DEV, cachePath)) {
-            return L"\"" + cachePath + L"\"";
-        }
-    }
-
-    // 4. Fallback extraction to %TEMP%\cli-chat\dev.exe
-    wchar_t tempPath[MAX_PATH] = {0};
-    if (GetTempPathW(MAX_PATH, tempPath) > 0) {
-        std::wstring cacheDir = std::wstring(tempPath) + L"cli-chat";
-        CreateDirectoryW(cacheDir.c_str(), NULL);
-        std::wstring cachePath = cacheDir + L"\\dev.exe";
-        if (ExtractResourceToFile(hInstance, IDR_EMBEDDED_DEV, cachePath)) {
-            return L"\"" + cachePath + L"\"";
-        }
-    }
-
-    // 5. Companion client-win.exe
-    if (FileExists(appDir + L"client-win.exe")) {
-        return L"\"" + appDir + L"client-win.exe\"";
-    }
-
-    // 6. Node.js developer fallback
-    if (FileExists(appDir + L"dev.js")) {
-        return L"node.exe \"" + appDir + L"dev.js\"";
-    }
-    if (FileExists(appDir + L"..\\dev.js")) {
-        return L"node.exe \"" + appDir + L"..\\dev.js\"";
-    }
-
-    return L"";
-}
-
-static void CloseStreams() {
-    if (g_input) CloseHandle(g_input);
-    if (g_output) CloseHandle(g_output);
-    g_input = g_output = NULL;
-}
-
-static bool StartEngine() {
-    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi = {};
-    std::vector<wchar_t> command(g_engineCommand.begin(), g_engineCommand.end());
-    command.push_back(0);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    bool ready = CreatePipe(&si.hStdInput, &g_input, &sa, 65536) &&
-                 CreatePipe(&g_output, &si.hStdOutput, &sa, 65536) &&
-                 SetHandleInformation(g_input, HANDLE_FLAG_INHERIT, 0) &&
-                 SetHandleInformation(g_output, HANDLE_FLAG_INHERIT, 0);
-    si.hStdError = si.hStdOutput;
-    bool started = ready && CreateProcessW(NULL, command.data(), NULL, NULL, TRUE,
-        CREATE_NO_WINDOW, NULL, g_engineDirectory.c_str(), &si, &pi);
-    if (si.hStdInput) CloseHandle(si.hStdInput);
-    if (si.hStdOutput) CloseHandle(si.hStdOutput);
-    if (!started) {
-        CloseStreams();
-        return false;
-    }
-    CloseHandle(pi.hThread);
-    g_hChildProcess = pi.hProcess;
-    g_startedAt = GetTickCount64();
-    return true;
-}
 
 static void AppendChat(const std::wstring& text) {
     int length = GetWindowTextLengthW(g_history);
@@ -205,34 +97,742 @@ static void AppendChat(const std::wstring& text) {
     SendMessageW(g_history, EM_SCROLLCARET, 0, 0);
 }
 
-static void ReadEngine() {
-    static std::string pending;
-    if (!g_output) { pending.clear(); return; }
-    char bytes[8192];
-    DWORD available, count;
-    for (int i = 0; i < 8 && PeekNamedPipe(g_output, NULL, 0, NULL, &available, NULL) && available; ++i) {
-        if (!ReadFile(g_output, bytes, sizeof(bytes), &count, NULL) || !count) break;
-        pending.append(bytes, count);
-    }
-    if (pending.empty()) return;
-    // Retain a split UTF-8 character for the next read.
-    size_t end = pending.size();
-    size_t lead = end - 1;
-    while (lead && (pending[lead] & 0xc0) == 0x80) --lead;
-    unsigned char first = pending[lead];
-    size_t width = first >= 240 ? 4 : first >= 224 ? 3 : first >= 192 ? 2 : 1;
-    if (lead + width > end) end = lead;
-    if (!end) return;
-    std::wstring text(end, 0);
-    text.resize(MultiByteToWideChar(CP_UTF8, 0, pending.data(), end, text.data(), end));
-    pending.erase(0, end);
-    std::wstring display;
-    for (wchar_t ch : text) {
-        if (ch == L'\n') display += L'\r';
-        if (ch != L'\r') display += ch;
-    }
-    AppendChat(display);
+namespace chat {
+using Json = nlohmann::json;
+namespace fs = std::filesystem;
+using std::string;
+using std::to_string;
+using Time = ULONGLONG;
+constexpr size_t MaxFile = 5 * 1024 * 1024;
+constexpr size_t Slice = 16384;
+constexpr Time Heartbeat = 3000;
+
+string utf8(const std::wstring& s) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), s.size(), nullptr, 0, nullptr, nullptr);
+    string out(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), s.size(), out.data(), n, nullptr, nullptr);
+    return out;
 }
+
+std::wstring wide(const string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), s.size(), nullptr, 0);
+    std::wstring out(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), s.size(), out.data(), n);
+    return out;
+}
+
+void print(const string& line) {
+    AppendChat(wide(line) + L"\r\n");
+}
+
+string trim(const string& text) {
+    auto start = text.find_first_not_of(" \r\n\t");
+    if (start == string::npos) return {};
+    return text.substr(start, text.find_last_not_of(" \r\n\t") - start + 1);
+}
+
+string encode(const string& s) {
+    string out;
+    const char* hex = "0123456789ABCDEF";
+    for (unsigned char c : s) {
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += c;
+        else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
+}
+
+string hexBytes(const unsigned char* bytes, size_t size) {
+    string out;
+    const char* digits = "0123456789abcdef";
+    for (size_t i = 0; i < size; ++i) {
+        out += digits[bytes[i] >> 4];
+        out += digits[bytes[i] & 15];
+    }
+    return out;
+}
+
+string newId() {
+    unsigned char bytes[12];
+    if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        throw std::runtime_error("Could not create a transfer ID");
+    return hexBytes(bytes, sizeof(bytes));
+}
+
+string digest(const string& bytes) {
+    unsigned char hash[32];
+    DWORD length = sizeof(hash);
+    if (!CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, nullptr,
+                               (const BYTE*)bytes.data(), bytes.size(), hash, &length))
+        throw std::runtime_error("Could not verify file contents");
+    return hexBytes(hash, length);
+}
+
+string base64(const string& bytes) {
+    DWORD length = 4 * ((bytes.size() + 2) / 3) + 1;
+    string out(length, 0);
+    if (!CryptBinaryToStringA((const BYTE*)bytes.data(), bytes.size(),
+                              CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, out.data(), &length))
+        throw std::runtime_error("Chunk encoding failed");
+    out.resize(length);
+    return out;
+}
+
+string decode(const string& text) {
+    DWORD length = Slice;
+    string out(length, 0);
+    if (text.empty() || !CryptStringToBinaryA(text.data(), text.size(), CRYPT_STRING_BASE64,
+                                              (BYTE*)out.data(), &length, nullptr, nullptr) || !length)
+        throw std::runtime_error("Invalid chunk");
+    out.resize(length);
+    return out;
+}
+
+// One transport per connection attempt. A stale worker only sees its own queues.
+struct Transport {
+    std::mutex lock;
+    std::condition_variable wake;
+    std::deque<string> input, output;
+    std::atomic<HINTERNET> socket{nullptr};
+    std::atomic<bool> stopped{false};
+    std::atomic<DWORD> error{0};
+
+    void stop(DWORD reason = 0) {
+        if (reason) error = reason;
+        stopped = true;
+        wake.notify_all();
+        if (auto handle = socket.exchange(nullptr)) WinHttpCloseHandle(handle);
+    }
+
+    void send(const Json& frame) {
+        string data = frame.dump();
+        std::lock_guard guard(lock);
+        if (output.size() >= 128) throw std::runtime_error("Send queue full");
+        output.push_back(std::move(data));
+        wake.notify_one();
+    }
+
+    void writeLoop() {
+        while (!stopped) {
+            std::unique_lock guard(lock);
+            wake.wait_for(guard, std::chrono::seconds(1), [&]{ return stopped || !output.empty(); });
+            if (stopped || output.empty()) continue;
+            string data = std::move(output.front());
+            output.pop_front();
+            guard.unlock();
+            DWORD status = WinHttpWebSocketSend(socket.load(), WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                                                data.data(), data.size());
+            if (status) stop(status);
+        }
+    }
+
+    void readLoop() {
+        string frame;
+        char buffer[16384];
+        while (!stopped) {
+            DWORD count = 0;
+            WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
+            DWORD status = WinHttpWebSocketReceive(socket.load(), buffer, sizeof(buffer), &count, &type);
+            if (status) { stop(status); return; }
+            if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+                USHORT code = 0;
+                WinHttpWebSocketQueryCloseStatus(socket.load(), &code, nullptr, 0, &count);
+                stop(code);
+                return;
+            }
+            if (frame.size() + count > 131072) throw std::runtime_error("Oversized message");
+            frame.append(buffer, count);
+            if (type == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE) continue;
+            if (type != WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) throw std::runtime_error("Invalid frame");
+            std::lock_guard guard(lock);
+            if (input.size() >= 512) throw std::runtime_error("Receive queue full");
+            input.push_back(std::move(frame));
+            frame.clear();
+        }
+    }
+
+    void run(std::wstring url) {
+        using Handle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+        URL_COMPONENTS parts = {};
+        parts.dwStructSize = sizeof(parts);
+        parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = (DWORD)-1;
+        if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts)) return stop(GetLastError());
+        std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+        std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+        if (path.empty()) path = L"/";
+        path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+        Handle session(WinHttpOpen(L"GLU/2.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0), WinHttpCloseHandle);
+        if (!session) return stop(GetLastError());
+        WinHttpSetTimeouts(session.get(), 10000, 10000, 10000, 15000);
+        Handle connection(WinHttpConnect(session.get(), host.c_str(), parts.nPort, 0), WinHttpCloseHandle);
+        if (!connection) return stop(GetLastError());
+        DWORD flags = parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+        Handle request(WinHttpOpenRequest(connection.get(), L"GET", path.c_str(), nullptr, nullptr,
+                                          nullptr, flags | WINHTTP_FLAG_ESCAPE_DISABLE), WinHttpCloseHandle);
+        if (!request || !WinHttpSetOption(request.get(), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) ||
+            !WinHttpSendRequest(request.get(), nullptr, 0, nullptr, 0, 0, 0) ||
+            !WinHttpReceiveResponse(request.get(), nullptr)) return stop(GetLastError());
+        socket = WinHttpWebSocketCompleteUpgrade(request.get(), 0);
+        if (!socket) return stop(GetLastError());
+        request.reset();
+        if (stopped) return stop();
+        std::thread writer([this] { try { writeLoop(); } catch (...) { stop(); } });
+        try { readLoop(); } catch (...) { stop(); }
+        stop();
+        writer.join();
+    }
+};
+
+struct Outgoing {
+    string filename, payload, hash;
+    fs::path source;
+    size_t size = 0, count = 0, index = 0;
+    bool offered = false, done = false, automatic = false;
+    Time next = 0, expires = 0;
+    std::deque<std::pair<string, size_t>> retries;
+};
+
+struct Incoming {
+    string sender, id, filename, hash;
+    fs::path target;
+    size_t size = 0, bytes = 0, received = 0;
+    bool compressed = false;
+    std::vector<string> chunks;
+    int retries = 0;
+    Time deadline = 0;
+};
+
+struct Receipt {
+    Json frame;
+    Time expires;
+};
+
+string readFile(const fs::path& file) {
+    if (!fs::is_regular_file(file)) throw std::runtime_error("Choose a regular file");
+    auto size = fs::file_size(file);
+    if (size > MaxFile) throw std::runtime_error("File exceeds 5 MiB");
+    std::ifstream stream(file, std::ios::binary);
+    string bytes(size, 0);
+    if (!stream.read(bytes.data(), size) || stream.peek() != EOF)
+        throw std::runtime_error("File unavailable or changing");
+    return bytes;
+}
+
+struct Client {
+    string username, room, clientId, endpoint = "wss://api.cfat.site/ws";
+    bool joined = false, returning = false, listing = false;
+    Time retryAt = 0, retryDelay = 1000, lastReply = 0, nextPing = 0;
+    std::shared_ptr<Transport> transport;
+    std::set<string> users;
+    fs::path directory, target;
+    string targetHash;
+    Time nextCheck = 0;
+    fs::file_time_type observed{};
+    uintmax_t observedSize = 0;
+    bool dirty = false;
+    std::map<string, Outgoing> outgoing;
+    std::map<string, Incoming> incoming;
+    std::map<string, Receipt> receipts;
+
+    void action(Json frame) {
+        frame["type"] = "action";
+        transport->send(frame);
+    }
+
+    void selectTarget(const fs::path& file) {
+        string hash;
+        if (!file.empty()) hash = digest(readFile(file));
+        target = file;
+        targetHash = hash;
+        observed = {};
+        dirty = false;
+        print(file.empty() ? "Auto-sync disabled" : "Watching: " + file.u8string());
+    }
+
+    void queueFile(const fs::path& file, string data, bool automatic) {
+        if (outgoing.size() >= 64) throw std::runtime_error("Transfer queue full");
+        Outgoing t;
+        t.source = file;
+        t.automatic = automatic;
+        t.filename = file.filename().u8string();
+        t.size = data.size();
+        t.hash = digest(data);
+        size_t length = 0;
+        std::unique_ptr<void, decltype(&mz_free)> compressed(
+            tdefl_compress_mem_to_heap(data.data(), data.size(), &length, TDEFL_DEFAULT_MAX_PROBES), mz_free);
+        if (compressed && length < data.size()) t.payload.assign((char*)compressed.get(), length);
+        else t.payload = std::move(data);
+        t.count = (t.payload.size() + Slice - 1) / Slice;
+        print((automatic ? "[Auto-sync] " : "Sending ") + t.filename + " (" + to_string(t.size) + " bytes)");
+        outgoing.emplace(newId(), std::move(t));
+    }
+
+    void watch(Time now) {
+        if (target.empty() || now < nextCheck) return;
+        nextCheck = now + 400;
+        std::error_code ec;
+        auto stamp = fs::last_write_time(target, ec);
+        if (ec) { dirty = true; return; }
+        auto size = fs::file_size(target, ec);
+        if (ec) return;
+        if (stamp != observed || size != observedSize) {
+            observed = stamp;
+            observedSize = size;
+            dirty = true;
+            return; // Give editors time to finish replacing the file.
+        }
+        if (!dirty) return;
+        for (auto& [id, t] : outgoing)
+            if (t.automatic && !t.done && t.source == target) return;
+        if (size > MaxFile) {
+            dirty = false;
+            print("Target exceeds 5 MiB");
+            return;
+        }
+        try {
+            auto data = readFile(target);
+            if (digest(data) != targetHash) queueFile(target, std::move(data), true);
+            dirty = false;
+        } catch (const std::exception& e) {
+            print(e.what());
+            nextCheck = now + 3000;
+        }
+    }
+
+    void sendChunk(const string& id, Outgoing& t, size_t index, const string& to) {
+        Json frame = {{"action","file_chunk"},{"id",id},{"index",index},{"i",index},
+                      {"n",t.count},{"totalChunks",t.count},{"excludeSelf",true},
+                      {"d",base64(t.payload.substr(index * Slice, Slice))}};
+        if (!to.empty()) frame["to"] = to;
+        action(frame);
+    }
+
+    void transmit(Time now) {
+        for (auto& [id, t] : outgoing) {
+            if (!t.retries.empty()) {
+                auto [peer, index] = t.retries.front();
+                sendChunk(id, t, index, peer);
+                t.retries.pop_front();
+                if (t.retries.empty() || t.retries.front().first != peer)
+                    action({{"action","file_done"},{"to",peer},{"id",id},{"totalChunks",t.count}});
+                return;
+            }
+            if (t.done || now < t.next) continue;
+            if (!t.offered) {
+                action({{"action","file_offer"},{"filename",t.filename},{"id",id},{"size",t.size},
+                        {"compressed",t.payload.size() < t.size},{"sha256",t.hash},
+                        {"totalChunks",t.count},{"excludeSelf",true}});
+                t.offered = true;
+                t.next = now + 150;
+            } else if (t.index < t.count) {
+                sendChunk(id, t, t.index, "");
+                ++t.index;
+            } else {
+                action({{"action","file_done"},{"id",id},{"totalChunks",t.count},{"excludeSelf",true}});
+                t.done = true;
+                t.expires = now + 120000;
+                if (t.automatic && target == t.source) targetHash = t.hash;
+                print("Sent to room: " + t.filename);
+            }
+            return;
+        }
+    }
+
+    void receipt(const Incoming& t, const string& result, const string& reason = "") {
+        Json reply = {{"action","file_receipt"},{"to",t.sender},{"id",t.id},
+                      {"result",result},{"reason",reason}};
+        receipts[t.id] = {reply, GetTickCount64() + 180000};
+        action(reply);
+    }
+
+    void finish(Incoming& t) {
+        string bytes;
+        for (auto& chunk : t.chunks) bytes += chunk;
+        if (t.compressed) {
+            string raw(t.size, 0);
+            if (tinfl_decompress_mem_to_mem(raw.data(), raw.size(), bytes.data(), bytes.size(), 0) != t.size)
+                throw std::runtime_error("Decompression failed");
+            bytes.swap(raw);
+        }
+        string hash = digest(bytes);
+        if (bytes.size() != t.size || (!t.hash.empty() && hash != t.hash))
+            throw std::runtime_error("File verification failed");
+        auto name = wide(t.filename);
+        bool match = !target.empty() && target == t.target &&
+                     _wcsicmp(target.filename().c_str(), name.c_str()) == 0;
+        fs::path destination = match ? target : directory / name;
+        if (!match && fs::exists(destination)) {
+            // Never overwrite the running app or unrelated local files.
+            destination = directory / (wide(newId()) + L"-" + name);
+        }
+        fs::path temp = destination.parent_path() / wide(".glu-" + newId() + ".tmp");
+        HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create file");
+        DWORD written = 0;
+        bool ok = WriteFile(file, bytes.data(), bytes.size(), &written, nullptr) && written == bytes.size();
+        CloseHandle(file);
+        if (!ok || !MoveFileExW(temp.c_str(), destination.c_str(), match ? MOVEFILE_REPLACE_EXISTING : 0)) {
+            DeleteFileW(temp.c_str());
+            throw std::runtime_error("Save failed. Check folder permissions and file locks");
+        }
+        if (match) targetHash = hash;
+        print("File saved: " + destination.u8string());
+        receipt(t, match ? "target" : "saved");
+    }
+
+    void missing(Incoming& t) {
+        Json indices = Json::array();
+        for (size_t i = 0; i < t.chunks.size() && indices.size() < 50; ++i)
+            if (t.chunks[i].empty()) indices.push_back(i);
+        action({{"action","file_request_chunks"},{"id",t.id},{"to",t.sender},{"missing",indices}});
+        t.deadline = GetTickCount64() + 2500;
+        ++t.retries;
+    }
+
+    void receiveFile(const Json& m, const string& sender, const string& kind) {
+        string id = m.at("id");
+        if (id.empty() || id.size() > 128) return;
+        if (kind == "file_offer") {
+            if (auto it = receipts.find(id); it != receipts.end()) {
+                if (it->second.frame["to"] == sender) action(it->second.frame);
+                return;
+            }
+            if (!incoming.count(id)) {
+                Incoming t;
+                t.id = id;
+                t.sender = sender;
+                t.filename = m.at("filename").get<string>();
+                t.size = m.at("size").get<size_t>();
+                t.target = target;
+                t.hash = m.value("sha256", "");
+                t.compressed = m.contains("compressed") && (m["compressed"] == 1 || m["compressed"] == true);
+                size_t count = m.at("totalChunks").get<size_t>();
+                if (t.size > MaxFile || count > 320 || (count == 0) != (t.size == 0) ||
+                    incoming.size() >= 16 || t.filename.empty() || t.filename == "." || t.filename == ".." ||
+                    t.filename.find_first_of("/\\:<>\"|?*") != string::npos || t.filename.find('\0') != string::npos) {
+                    receipt(t, "failed", "Invalid name, size or transfer limit");
+                    return;
+                }
+                t.chunks.resize(count);
+                t.deadline = GetTickCount64() + 2500;
+                print("Receiving " + t.filename + " from " + sender);
+                incoming.emplace(id, std::move(t));
+            }
+        }
+        auto it = incoming.find(id);
+        if (it == incoming.end() || it->second.sender != sender) return;
+        auto& t = it->second;
+        try {
+            if (kind == "file_cancel") {
+                print("Cancelled: " + t.filename);
+                incoming.erase(it);
+                return;
+            }
+            if (kind == "file_offer") action({{"action","file_accept"},{"to",sender},{"id",id}});
+            if (kind == "file_chunk") {
+                size_t index = m.value("index", m.value("i", -1));
+                if (index >= t.chunks.size() || !t.chunks[index].empty()) return;
+                string part = decode(m.value("d", m.value("data", "")));
+                t.bytes += part.size();
+                if (t.bytes > MaxFile) throw std::runtime_error("Transfer too large");
+                t.chunks[index] = std::move(part);
+                ++t.received;
+                t.retries = 0;
+                t.deadline = GetTickCount64() + 2500;
+            }
+            if (t.received < t.chunks.size()) {
+                if (kind == "file_done") missing(t);
+                return;
+            }
+            finish(t);
+        } catch (const std::exception& e) {
+            print("Receive failed: " + string(e.what()));
+            receipt(t, "failed", "Unable to verify or save file");
+        }
+        incoming.erase(it);
+    }
+
+    void onAction(const Json& m) {
+        string sender = m.value("fromUser", m.value("user", ""));
+        string kind = m.value("action", "");
+        if (sender.empty() || sender == username) return;
+        if (kind == "peer_ping") {
+            if (m.contains("id") && m["id"].is_number_integer())
+                action({{"action","peer_pong"},{"to",sender},{"id",m["id"]}});
+        } else if (kind == "whisper") {
+            print("[PM from " + sender + "] " + m.value("message", ""));
+        } else if (kind == "file_offer" || kind == "file_chunk" || kind == "file_done" || kind == "file_cancel") {
+            receiveFile(m, sender, kind);
+        } else if (kind.rfind("file_", 0) == 0) {
+            auto found = outgoing.find(m.value("id", ""));
+            if (found == outgoing.end()) return;
+            auto& t = found->second;
+            if (kind == "file_accept") t.next = 0;
+            if (kind == "file_reject") print(sender + " declined " + t.filename);
+            if (kind == "file_receipt")
+                print("[Delivery] " + sender + " · " + t.filename + " · " + m.value("result","") + " " + m.value("reason",""));
+            if (kind == "file_request_chunks") {
+                for (auto& index : m.at("missing")) {
+                    if (t.retries.size() >= 320) break;
+                    if (index.is_number_unsigned() && index.get<size_t>() < t.count)
+                        t.retries.emplace_back(sender, index.get<size_t>());
+                }
+            }
+        }
+    }
+
+    void disconnect() {
+        if (transport) transport->stop();
+        transport.reset();
+        joined = false;
+        users.clear();
+    }
+
+    void rejectRoom(bool full) {
+        disconnect();
+        incoming.clear();
+        outgoing.clear();
+        receipts.clear();
+        if (returning && !target.empty()) selectTarget({});
+        returning = false;
+        room.clear();
+        print(full ? "Room full (2 people maximum)" : "Only one web client per room");
+        prompt();
+    }
+
+    void renameUser() {
+        disconnect();
+        username.clear();
+        print("Username taken. Enter another username:");
+    }
+
+    void frame(const Json& m) {
+        string type = m.value("type", "");
+        if (type == "pong") {
+            lastReply = GetTickCount64();
+            retryDelay = 1000;
+        } else if (type == "room_state" || type == "user_joined" || type == "user_left") {
+            if (m.contains("users") && m["users"].is_array()) {
+                users.clear();
+                for (auto& name : m["users"]) if (name.is_string()) users.insert(name.get<string>());
+            }
+            if (type == "room_state") {
+                if (!joined) {
+                    joined = true;
+                    print("Connected · Room " + room + " · User " + username);
+                    if (returning) action({{"action","peer_reconnected"},{"excludeSelf",true}});
+                    returning = true;
+                    for (auto& [id, t] : outgoing) {
+                        if (!t.done) { t.offered = false; t.index = 0; }
+                    }
+                    for (auto& [id, t] : incoming) missing(t);
+                }
+                if (listing) {
+                    string list = "Online:";
+                    for (auto& name : users) list += "  " + name;
+                    print(list);
+                    listing = false;
+                }
+            } else {
+                string name = m.value("user", "");
+                if (type == "user_joined") users.insert(name);
+                else users.erase(name);
+                if (name != username) print(name + (type == "user_joined" ? " joined" : " left"));
+            }
+        } else if (type == "chat") {
+            string name = m.value("user", "");
+            if (name != username) print(name + ": " + m.value("message", ""));
+        } else if (type == "action" || type == "game") onAction(m);
+        else if (type == "system") print(m.value("message", ""));
+        else if (type == "error") {
+            string code = m.value("code", "");
+            if (code == "ROOM_FULL" || code == "WEB_LIMIT") rejectRoom(code == "ROOM_FULL");
+            else if (code == "USERNAME_TAKEN") renameUser();
+            else print(m.value("error", m.value("message", "Server error")));
+        }
+    }
+
+    void connect(Time now) {
+        string url = endpoint;
+        if (url.rfind("wss://",0) == 0) url.replace(0,3,"https");
+        else if (url.rfind("ws://",0) == 0) url.replace(0,2,"http");
+        else throw std::runtime_error("Expected a ws:// or wss:// address");
+        url += url.find('?') == string::npos ? "?" : "&";
+        url += "room=" + encode(room) + "&user=" + encode(username) + "&clientId=" + clientId + "&game=chat";
+        lastReply = now;
+        nextPing = now + Heartbeat;
+        transport = std::make_shared<Transport>();
+        std::thread([link = transport, address = wide(url)] {
+            try { link->run(address); }
+            catch (...) { link->stop(); }
+        }).detach();
+        print("Connecting to " + room + "…");
+    }
+
+    void tick() {
+        Time now = GetTickCount64();
+        if (username.empty() || room.empty()) return;
+        if (!transport) {
+            if (now >= retryAt) connect(now);
+            return;
+        }
+        std::deque<string> frames;
+        {
+            std::lock_guard guard(transport->lock);
+            frames.swap(transport->input);
+        }
+        for (auto& data : frames) {
+            try { frame(Json::parse(data)); }
+            catch (const Json::exception&) { print("Ignored malformed server message"); }
+            if (!transport) return;
+        }
+        if (transport->stopped) {
+            if (transport->error == 4004 || transport->error == 4005)
+                return rejectRoom(transport->error == 4004);
+            if (transport->error == 4003) return renameUser();
+            throw std::runtime_error("Connection closed (" + to_string(transport->error.load()) + ")");
+        }
+        if (now > lastReply + 15000) throw std::runtime_error("Connection timed out");
+        if (!joined) return;
+        if (now >= nextPing) {
+            transport->send({{"type","ping"}});
+            if (users.size() > 1) action({{"action","peer_ping"},{"id",now},{"excludeSelf",true}});
+            nextPing = now + Heartbeat;
+        }
+        // The relay doesn't store files. Keep offline edits pending until a
+        // recipient joins, then read the latest version from disk.
+        if (users.size() > 1) {
+            watch(now);
+            transmit(now);
+        } else {
+            for (auto& [id, t] : outgoing) {
+                if (!t.done && t.offered) {
+                    t.offered = false;
+                    t.index = 0;
+                }
+            }
+        }
+        for (auto it = incoming.begin(); it != incoming.end();) {
+            auto& t = it->second;
+            if (now >= t.deadline) {
+                if (t.retries >= 5) {
+                    print("Transfer timed out: " + t.filename);
+                    receipt(t, "failed", "Missing chunks");
+                    it = incoming.erase(it);
+                    continue;
+                }
+                missing(t);
+            }
+            ++it;
+        }
+        for (auto it = outgoing.begin(); it != outgoing.end();) {
+            if (it->second.done && now >= it->second.expires) it = outgoing.erase(it);
+            else ++it;
+        }
+        for (auto it = receipts.begin(); it != receipts.end();) {
+            if (now >= it->second.expires) it = receipts.erase(it);
+            else ++it;
+        }
+    }
+
+    void poll() {
+        try { tick(); }
+        catch (const std::exception& e) {
+            disconnect();
+            retryAt = GetTickCount64() + retryDelay;
+            print(string(e.what()) + " · reconnecting in " + to_string(retryDelay / 1000) + "s");
+            retryDelay = std::min<Time>(retryDelay * 2, 15000);
+        }
+    }
+
+    void start() {
+        directory = fs::current_path();
+        clientId = "cli-" + newId();
+        int count = 0;
+        LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &count);
+        bool quiet = false;
+        for (int i = 1; args && i < count; ++i) {
+            string arg = utf8(args[i]);
+            size_t split = arg.find('=');
+            string key = arg.substr(0, split);
+            if (key == "-s") { quiet = true; continue; }
+            if (split == string::npos && i+1 >= count) continue;
+            string value = trim(split == string::npos ? utf8(args[++i]) : arg.substr(split+1));
+            if (key == "--room" || key == "-r") room = value;
+            if (key == "--user" || key == "-u") username = value;
+            if (key == "--ws-url") endpoint = value;
+        }
+        if (args) LocalFree(args);
+        if (!quiet) print("glu · Type /help for commands");
+        prompt();
+    }
+
+    void prompt() {
+        if (username.empty()) print("Username:");
+        else if (room.empty()) print("Room code (Enter for 6767):");
+        else { retryAt = 0; retryDelay = 1000; }
+    }
+
+    void submit(string line) {
+        line = trim(line);
+        if (line == "/quit" || line == "/exit") {
+            PostMessageW(g_hWndHost, WM_CLOSE, 0, 0);
+            return;
+        }
+        if (username.empty() || room.empty()) {
+            if (username.empty()) username = utf8(wide(line).substr(0,24));
+            else room = line.empty() ? "6767" : utf8(wide(line).substr(0,35));
+            return prompt();
+        }
+        if (line.empty()) return;
+        size_t pos = line.find(' ');
+        string cmd = line.substr(0, pos);
+        string arg = pos == string::npos ? "" : trim(line.substr(pos+1));
+        if (cmd == "/target" || cmd == "/send") {
+            if (arg.size() >= 2 && (arg.front() == '"' || arg.front() == '\'') && arg.back() == arg.front())
+                arg = arg.substr(1, arg.size()-2);
+            if (cmd == "/target" && arg.empty()) return print(target.empty() ? "No target" : target.u8string());
+            if (cmd == "/target" && (arg == "off" || arg == "stop" || arg == "clear")) return selectTarget({});
+            if (arg.empty()) return print("Usage: /send <path>");
+            auto file = (directory / wide(arg)).lexically_normal();
+            if (cmd == "/target") return selectTarget(file);
+            if (!joined) return print("Not connected");
+            if (users.size() < 2) return print("No recipient in room");
+            return queueFile(file, readFile(file), false);
+        }
+        if (cmd == "/help") print("/list   /room [name]   /w <user> <message>   /dir   /ls   /send <path>   /target [path|off]   /quit");
+        else if (cmd == "/dir") print(directory.u8string());
+        else if (cmd == "/ls") {
+            for (auto& item : fs::directory_iterator(directory))
+                print(item.path().filename().u8string() + (item.is_directory() ? "/" : ""));
+        } else if (cmd == "/room") {
+            if (arg.empty() || arg == room) return print("Room: " + room);
+            disconnect();
+            outgoing.clear();
+            incoming.clear();
+            receipts.clear();
+            if (!target.empty()) selectTarget({});
+            room = utf8(wide(arg).substr(0,35));
+            returning = false;
+            prompt();
+        } else if (!joined) print("Not connected");
+        else if (cmd == "/list") {
+            listing = true;
+            transport->send({{"type","get_room_state"}});
+        } else if (cmd == "/w") {
+            auto space = arg.find(' ');
+            if (space == string::npos) return print("Usage: /w <user> <message>");
+            action({{"action","whisper"},{"to",arg.substr(0,space)},{"message",arg.substr(space+1)}});
+        } else if (line.front() == '/') print("Unknown command. Type /help");
+        else transport->send({{"type","chat"},{"text",line}});
+    }
+};
+
+static Client client;
+} // namespace chat
 
 static void DarkTitleBar(HWND window) {
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
@@ -326,41 +926,11 @@ static LRESULT CALLBACK ChatProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
 
 static void SubmitLine() {
     wchar_t line[4097];
-    int n = GetWindowTextW(g_edit, line, 4097);
-    char data[16385];
-    int bytes = WideCharToMultiByte(CP_UTF8, 0, line, n, data, sizeof(data)-1, NULL, NULL);
-    data[bytes++] = '\n';
-    DWORD written = 0;
-    if (!g_input || !WriteFile(g_input, data, bytes, &written, NULL) || written != (DWORD)bytes) {
-        AppendChat(L"\r\nEngine restarting. Try again shortly.\r\n");
-        return;
-    }
+    GetWindowTextW(g_edit, line, 4097);
     AppendChat(std::wstring(L"> ") + line + L"\r\n");
     SetWindowTextW(g_edit, L"");
-}
-
-// Run on the host message thread so shutdown and restart cannot race.
-void CheckEngine() {
-    const ULONGLONG now = GetTickCount64();
-    if (g_bExiting || g_engineCommand.empty()) return;
-    if (g_hChildProcess) {
-        if (WaitForSingleObject(g_hChildProcess, 0) != WAIT_OBJECT_0) return;
-        DWORD code = 1;
-        GetExitCodeProcess(g_hChildProcess, &code);
-        CloseHandle(g_hChildProcess);
-        g_hChildProcess = NULL;
-        CloseStreams();
-        if (code == 0 || code == 0xC000013A) {
-            g_bExiting = true;
-            PostMessageW(g_hWndHost, WM_CLOSE, 0, 0);
-            return;
-        }
-        if (now - g_startedAt > 60000) g_restartDelay = 1000;
-    } else {
-        if (now < g_restartAt || StartEngine()) return;
-    }
-    g_restartAt = now + g_restartDelay;
-    if (g_restartDelay < 15000) g_restartDelay = g_restartDelay >= 8000 ? 15000 : g_restartDelay * 2;
+    try { chat::client.submit(chat::utf8(line)); }
+    catch (const std::exception& e) { chat::print(e.what()); }
 }
 
 /* ─── Custom PIN Dialog Window Procedure (Card-Based Display) ────────────── */
@@ -705,76 +1275,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcscpy_s(g_nid.szTip, L"glu");
     g_bTrayActive = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
 
-    if (!g_hWndHost || !g_bTrayActive || !SetTimer(g_hWndHost, IDT_ENGINE, 50, NULL)) {
+    if (!g_hWndHost || !g_bTrayActive || !SetTimer(g_hWndHost, IDT_ENGINE, 25, NULL)) {
         Cleanup();
         return 1;
     }
 
-    // 7. Forward any CLI arguments passed to glu.exe
-    std::wstring cmdArgs;
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv && argc > 1) {
-        for (int i = 1; i < argc; ++i) {
-            if (!cmdArgs.empty()) cmdArgs += L" ";
-            cmdArgs += argv[i];
-        }
-        LocalFree(argv);
-    }
-
-    // Determine current executable directory
-    wchar_t exePath[MAX_PATH] = {0};
-    GetModuleFileNameW(NULL, exePath, MAX_PATH);
-    std::wstring appDir = exePath;
-    size_t lastSlash = appDir.find_last_of(L"\\/");
-    if (lastSlash != std::wstring::npos) {
-        appDir = appDir.substr(0, lastSlash + 1);
-    } else {
-        appDir = L".\\";
-    }
-
-    // Resolve or extract the chat engine
-    std::wstring targetCmd = ResolveOrExtractEngine(hInstance, appDir);
-
-    if (targetCmd.empty()) {
-        MessageBoxW(NULL,
-            L"Could not launch chat engine.\n\nPlease check your Windows temp or local app data permissions.",
-            L"GLU - Error",
-            MB_ICONERROR | MB_OK);
-        Cleanup();
-        return 1;
-    }
-
-    if (!cmdArgs.empty()) {
-        targetCmd += L" " + cmdArgs;
-    }
-
-    GUID id = {};
-    wchar_t sessionId[40] = {};
-    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, sessionId, 40)) {
-        Cleanup();
-        return 1;
-    }
-    g_session = std::wstring(L"glu-") + sessionId;
-    SetEnvironmentVariableW(L"GLU_SESSION", g_session.c_str());
-    g_engineDirectory = appDir;
-    SetEnvironmentVariableW(L"GLU_NATIVE_WINDOW", L"1");
-    g_engineCommand = targetCmd;
-    if (!StartEngine()) {
-        g_engineCommand.clear();
-        MessageBoxW(NULL, L"Could not start the chat engine.", L"GLU", MB_ICONERROR);
-        Cleanup();
-        return 1;
-    }
-
-    // 10. Initial PIN Security Check: Requires "CFAT" before revealing interface
     if (!PromptForPin(NULL)) {
         // User cancelled initial PIN authentication -> clean exit
         Cleanup();
         return 0;
     }
 
-    // PIN validated successfully -> show the interface!
+    try { chat::client.start(); }
+    catch (const std::exception& e) {
+        MessageBoxW(NULL, chat::wide(e.what()).c_str(), L"GLU", MB_ICONERROR);
+        Cleanup();
+        return 1;
+    }
     ShowConsole(true);
 
     // 11. Message Loop
@@ -816,18 +1333,8 @@ void OpenSelectTargetDialog() {
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
     if (GetOpenFileNameW(&ofn)) {
-        const std::wstring pipe = L"\\\\.\\pipe\\" + g_session;
-        HANDLE picker = CreateFileW(pipe.c_str(), GENERIC_WRITE, 0, NULL,
-                                    OPEN_EXISTING, 0, NULL);
-        const DWORD bytes = (DWORD)(wcslen(szFile) * sizeof(wchar_t));
-        DWORD sent = 0;
-        if (picker != INVALID_HANDLE_VALUE) {
-            WriteFile(picker, szFile, bytes, &sent, NULL);
-            CloseHandle(picker);
-        }
-        if (sent != bytes)
-            MessageBoxW(g_hConsole, L"Chat is restarting. Please select the file again.",
-                        L"Select Target", MB_OK | MB_ICONINFORMATION);
+        try { chat::client.selectTarget(szFile); }
+        catch (const std::exception& e) { chat::print(e.what()); }
     }
 
     if (g_hConsole && IsWindow(g_hConsole)) {
@@ -852,8 +1359,7 @@ LRESULT CALLBACK TrayHostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
     switch (msg) {
         case WM_TIMER: {
             if (wParam == IDT_ENGINE && !g_bExiting) {
-                ReadEngine();
-                CheckEngine();
+                chat::client.poll();
             }
             return 0;
         }
@@ -934,29 +1440,11 @@ void Cleanup() {
     if (g_hWndHost) {
         KillTimer(g_hWndHost, IDT_ENGINE);
     }
-    CloseStreams();
+    chat::client.disconnect();
 
     if (g_bTrayActive) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         g_bTrayActive = false;
-    }
-
-    if (g_hChildProcess) {
-        if (WaitForSingleObject(g_hChildProcess, 500) == WAIT_TIMEOUT) {
-            TerminateProcess(g_hChildProcess, 0);
-        }
-        CloseHandle(g_hChildProcess);
-        g_hChildProcess = NULL;
-    }
-
-    if (!g_session.empty()) {
-        wchar_t temp[MAX_PATH + 1] = {};
-        DWORD len = GetTempPathW(MAX_PATH, temp);
-        if (len && len < MAX_PATH) {
-            std::wstring state = std::wstring(temp) + g_session + L".json";
-            DeleteFileW(state.c_str());
-            DeleteFileW((state + L".tmp").c_str());
-        }
     }
 
     if (g_hConsole) {

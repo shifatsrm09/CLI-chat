@@ -11,9 +11,9 @@
 
 <p align="center">
   <img alt="Version 2.1.0" src="https://img.shields.io/badge/version-2.1.0-5865F2">
-  <img alt="Node.js 18+" src="https://img.shields.io/badge/Node.js-18%2B-339933?logo=node.js&logoColor=white">
+  <img alt="C++17" src="https://img.shields.io/badge/C%2B%2B-17-00599C">
   <img alt="GUI Win32 C++" src="https://img.shields.io/badge/GUI-Win32%20C%2B%2B-00599C?logo=cplusplus&logoColor=white">
-  <img alt="Windows & Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D4">
+  <img alt="Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-0078D4">
   <img alt="Cloudflare Edge" src="https://img.shields.io/badge/relay-Cloudflare%20Edge-F38020?logo=cloudflare&logoColor=white">
 </p>
 
@@ -40,56 +40,28 @@
 - **Target File Auto-Sync (`/target`):** Watches a local file for changes and auto-transmits the update to the room whenever you save in your editor.
 - **Close-to-Tray Native Host (`glu.exe`):** Native Windows C++ host that intercepts the window close button (`X` or Alt+F4) and minimizes to the System Tray, keeping transfers active in the background.
 - **Private Whispers (`/w`):** Direct 1-to-1 targeted messaging within any room.
-- **Dual Backend Support:** Connect via Cloudflare Edge Worker (`api.cfat.site`) or Syncplay TLS server (`syncplay.pl:8995`).
-- **Stealth Mode (`-s`):** Strips ANSI formatting for minimal or low-profile terminal use.
+- **Connectivity:** GLU connects to the CFAT WebSocket relay and reconnects automatically after network interruptions.
 
 ---
 
 ## Quick Start
 
-### Standalone Executables (No Node.js Required)
+Run `glu.exe` on Windows. Enter your PIN, username and room code. Press Enter at the room prompt to use 6767.
 
-Grab the latest standalone binary from [GitHub Releases](https://github.com/shifatsrm09/CLI-chat/releases/latest):
+### Build from source
 
-```powershell
-# Windows Mini GLU with System Tray support
-.\glu.exe
-
-# Windows standalone terminal client
-.\dev.exe
-# or dev client
-.\dev.exe
-
-# Linux standalone terminal client
-chmod +x dev-linux && ./dev-linux
-```
-
-### Run from Source (Node.js)
+Install CMake 3.24+, Ninja and MinGW-w64 with GCC, G++ and windres on PATH. The first build downloads pinned copies of nlohmann/json and miniz. Exit GLU from the tray before replacing a running executable.
 
 ```powershell
-npm install
-
-# Start the interactive client
-npm start
-
-# Or run the dev client directly
-npm run dev
-
-# Or launch the native GUI host
-npm run gui
+./build
+.\build\glu.exe --user alice --room 6767
 ```
 
-Non-interactive startup with command-line flags:
-
-```powershell
-node dev.js --user alice --room 6767
-```
-
----
+Only `build/glu.exe` is needed to run GLU. Use `--ws-url` to select another compatible relay.
 
 ## GLU & Tray Mode
 
-`glu.exe` provides a native Win32 host wrapper for the terminal:
+`glu.exe` runs the chat engine and Win32 interface in one process.
 
 - **Close to Tray:** Clicking the **X** button hides the console window into the Windows System Tray while keeping WebSocket connections and file transfers alive.
 - **Restore:** Double-click the tray icon to restore the terminal window instantly.
@@ -119,6 +91,4 @@ node dev.js --user alice --room 6767
 | Platform | Executable | Status |
 |:---|:---|:---|
 | Windows x64 (GLU + Tray) | `glu.exe` | ✅ Available |
-| Windows x64 (CLI) | `dev.exe` | ✅ Available |
-| Linux x64 (CLI) | `dev-linux` | ✅ Available |
 | Web Browser | [chat.cfat.site](https://chat.cfat.site) | ✅ Live |
