@@ -1,20 +1,4 @@
-/**
- * GLU Chat - Military-Grade Native Console Host with Fail-Safe Tray Integration
- * & Custom Card-Style Security PIN Lock Screen
- *
- * Enhanced High-Reliability Native Host:
- *  - Zero runtime dependencies (statically linked, payload embedded)
- *  - 100% Fail-Safe System Tray interception: 'X' button NEVER terminates prematurely
- *  - Security PIN Lock Screen: 4 sleek cards matching the exact design
- *  - Shows typed characters in real time inside the cards
- *  - Non-case-sensitive validation for "CFAT"
- *  - Background process protection: locking to tray NEVER terminates child process or drops transfers
- *  - Non-blocking SendMessageTimeoutW + Geometric Titlebar Fallback
- *  - Kernel-level SetConsoleCtrlHandler protection against OS-level termination
- *  - Hook health watchdog timer with automated recovery
- *  - Full ANSI console support, cursor control, and progress animations
- *  - Single-instance protection and restore signaling
- */
+// GLU native chat window, tray and PIN prompt.
 
 #ifndef UNICODE
 #define UNICODE
@@ -38,9 +22,8 @@
 #define ID_TRAY_RESTORE    2002
 #define ID_TRAY_HIDE       2003
 #define ID_TRAY_EXIT       2004
-#define IDT_HOOK_WATCHDOG  5001
-#define IDT_WRONG_FLASH    6001
-#define IDT_TARGET_POSITION 6002
+#define IDT_ENGINE 5001
+#define IDT_WRONG_FLASH 6001
 
 #define WM_APP_TRAY        (WM_APP + 1)
 #define IDR_EMBEDDED_DEV   101
@@ -48,13 +31,14 @@
 /* ─── Global State ───────────────────────────────────────────────────────── */
 static HINSTANCE        g_hInstance         = NULL;
 static HWND             g_hWndHost          = NULL; // Message-only window for Tray
-static HWND             g_hConsole          = NULL; // Real Console Window
-static HHOOK            g_hMouseHook        = NULL;
-static HHOOK            g_hKbdHook          = NULL;
+static HWND g_hConsole = NULL, g_edit = NULL, g_history = NULL;
+static HANDLE g_input = NULL, g_output = NULL;
+static HBRUSH g_background = NULL;
+static HFONT g_font = NULL;
 static NOTIFYICONDATAW  g_nid               = {0};
 static bool             g_bTrayActive       = false;
 static bool             g_bExiting          = false;
-static bool             g_bCloseMouseDown   = false;
+
 static HANDLE           g_hSingleMutex      = NULL;
 
 static HANDLE           g_hChildProcess     = NULL;
@@ -62,9 +46,6 @@ static std::wstring g_engineCommand, g_engineDirectory, g_session;
 static ULONGLONG g_startedAt = 0, g_restartAt = 0;
 static DWORD g_restartDelay = 1000;
 static HWND             g_hTargetBtnWnd     = NULL;
-static HWINEVENTHOOK    g_hWinEventHook     = NULL;
-static bool             g_bTargetBtnHover   = false;
-
 
 /* ─── Security PIN State ─────────────────────────────────────────────────── */
 static const wchar_t*   GLU_PIN_CODE        = L"CFAT";
@@ -78,22 +59,15 @@ static bool             g_bWrongFlash       = false;
 /* ─── Forward Declarations ───────────────────────────────────────────────── */
 LRESULT CALLBACK TrayHostWndProc(HWND, UINT, WPARAM, LPARAM);
 LRESULT CALLBACK PinDialogWndProc(HWND, UINT, WPARAM, LPARAM);
-LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam);
-LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
-BOOL WINAPI ConsoleCtrlHandler(DWORD dwCtrlType);
 void CheckEngine();
 bool PromptForPin(HWND hParent);
 void ShowConsole(bool show);
 void ShowTrayBalloon(const std::wstring& title, const std::wstring& msg);
-void EnsureHooksInstalled();
+
 void Cleanup();
 bool FileExists(const std::wstring& path);
 std::wstring ResolveOrExtractEngine(HINSTANCE hInstance, const std::wstring& appDir);
 bool ExtractResourceToFile(HINSTANCE hInstance, int resId, const std::wstring& destPath);
-bool IsPointInConsoleCloseButton(POINT pt);
-LRESULT CALLBACK TargetBtnWndProc(HWND, UINT, WPARAM, LPARAM);
-void CreateTargetButton(HINSTANCE hInstance);
-void UpdateTargetButtonPosition();
 void OpenSelectTargetDialog();
 
 /* ─── Helper: File Existence Check ───────────────────────────────────────── */
@@ -187,17 +161,182 @@ std::wstring ResolveOrExtractEngine(HINSTANCE hInstance, const std::wstring& app
     return L"";
 }
 
+static void CloseStreams() {
+    if (g_input) CloseHandle(g_input);
+    if (g_output) CloseHandle(g_output);
+    g_input = g_output = NULL;
+}
+
 static bool StartEngine() {
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = {};
     std::vector<wchar_t> command(g_engineCommand.begin(), g_engineCommand.end());
     command.push_back(0);
-    if (!CreateProcessW(NULL, command.data(), NULL, NULL, TRUE, 0, NULL,
-                        g_engineDirectory.c_str(), &si, &pi)) return false;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    bool ready = CreatePipe(&si.hStdInput, &g_input, &sa, 65536) &&
+                 CreatePipe(&g_output, &si.hStdOutput, &sa, 65536) &&
+                 SetHandleInformation(g_input, HANDLE_FLAG_INHERIT, 0) &&
+                 SetHandleInformation(g_output, HANDLE_FLAG_INHERIT, 0);
+    si.hStdError = si.hStdOutput;
+    bool started = ready && CreateProcessW(NULL, command.data(), NULL, NULL, TRUE,
+        CREATE_NO_WINDOW, NULL, g_engineDirectory.c_str(), &si, &pi);
+    if (si.hStdInput) CloseHandle(si.hStdInput);
+    if (si.hStdOutput) CloseHandle(si.hStdOutput);
+    if (!started) {
+        CloseStreams();
+        return false;
+    }
     CloseHandle(pi.hThread);
     g_hChildProcess = pi.hProcess;
     g_startedAt = GetTickCount64();
     return true;
+}
+
+static void AppendChat(const std::wstring& text) {
+    int length = GetWindowTextLengthW(g_history);
+    if (length > 500000) {
+        SendMessageW(g_history, EM_SETSEL, 0, 100000);
+        SendMessageW(g_history, EM_REPLACESEL, FALSE, (LPARAM)L"");
+    }
+    SendMessageW(g_history, EM_SETSEL, -1, -1);
+    SendMessageW(g_history, EM_SETSEL, GetWindowTextLengthW(g_history), -1);
+    SendMessageW(g_history, EM_REPLACESEL, FALSE, (LPARAM)text.c_str());
+    SendMessageW(g_history, EM_SCROLLCARET, 0, 0);
+}
+
+static void ReadEngine() {
+    static std::string pending;
+    if (!g_output) { pending.clear(); return; }
+    char bytes[8192];
+    DWORD available, count;
+    for (int i = 0; i < 8 && PeekNamedPipe(g_output, NULL, 0, NULL, &available, NULL) && available; ++i) {
+        if (!ReadFile(g_output, bytes, sizeof(bytes), &count, NULL) || !count) break;
+        pending.append(bytes, count);
+    }
+    if (pending.empty()) return;
+    // Retain a split UTF-8 character for the next read.
+    size_t end = pending.size();
+    size_t lead = end - 1;
+    while (lead && (pending[lead] & 0xc0) == 0x80) --lead;
+    unsigned char first = pending[lead];
+    size_t width = first >= 240 ? 4 : first >= 224 ? 3 : first >= 192 ? 2 : 1;
+    if (lead + width > end) end = lead;
+    if (!end) return;
+    std::wstring text(end, 0);
+    text.resize(MultiByteToWideChar(CP_UTF8, 0, pending.data(), end, text.data(), end));
+    pending.erase(0, end);
+    std::wstring display;
+    for (wchar_t ch : text) {
+        if (ch == L'\n') display += L'\r';
+        if (ch != L'\r') display += ch;
+    }
+    AppendChat(display);
+}
+
+static void DarkTitleBar(HWND window) {
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (!dwm) return;
+    using SetAttribute = HRESULT (WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+    auto set = (SetAttribute)GetProcAddress(dwm, "DwmSetWindowAttribute");
+    if (set) {
+        BOOL dark = TRUE;
+        if (FAILED(set(window, 20, &dark, sizeof(dark))))
+            set(window, 19, &dark, sizeof(dark));
+        COLORREF caption = RGB(22,25,28);
+        set(window, 35, &caption, sizeof(caption)); // DWMWA_CAPTION_COLOR on Windows 11
+    }
+    FreeLibrary(dwm);
+}
+
+static LRESULT CALLBACK ChatProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CLOSE:
+            ShowConsole(false);
+            return 0;
+        case WM_SETFOCUS:
+            SetFocus(g_edit);
+            return 0;
+        case WM_GETMINMAXINFO:
+            ((MINMAXINFO*)lp)->ptMinTrackSize = {420, 260};
+            return 0;
+        case WM_SIZE: {
+            if (wp == SIZE_MINIMIZED || !g_edit) return 0;
+            int w = LOWORD(lp), h = HIWORD(lp);
+            MoveWindow(g_history, 12, 12, w-24, h-68, TRUE);
+            MoveWindow(g_edit, 20, h-37, w-168, 20, TRUE);
+            MoveWindow(g_hTargetBtnWnd, w-130, h-42, 118, 30, TRUE);
+            InvalidateRect(window, NULL, TRUE);
+            return 0;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(window, &ps);
+            RECT area;
+            GetClientRect(window, &area);
+            RECT field = {12, area.bottom-42, area.right-140, area.bottom-12};
+            HBRUSH brush = (HBRUSH)GetStockObject(DC_BRUSH);
+            SetDCBrushColor(dc, RGB(32,36,41));
+            FillRect(dc, &field, brush);
+            SetDCBrushColor(dc, GetFocus() == g_edit ? RGB(94,132,132) : RGB(60,67,75));
+            FrameRect(dc, &field, brush);
+            EndPaint(window, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM: {
+            auto item = (DRAWITEMSTRUCT*)lp;
+            if (item->hwndItem != g_hTargetBtnWnd) break;
+            HDC dc = item->hDC;
+            int saved = SaveDC(dc);
+            RECT box = item->rcItem;
+            HBRUSH brush = (HBRUSH)GetStockObject(DC_BRUSH);
+            SetDCBrushColor(dc, item->itemState & ODS_SELECTED ? RGB(35,45,50) : RGB(46,54,61));
+            FillRect(dc, &box, brush);
+            SetDCBrushColor(dc, item->itemState & ODS_FOCUS ? RGB(94,132,132) : RGB(68,79,87));
+            FrameRect(dc, &box, brush);
+            SelectObject(dc, (HFONT)SendMessageW(item->hwndItem, WM_GETFONT, 0, 0));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(225,232,235));
+            DrawTextW(dc, L"Select Target", -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            RestoreDC(dc, saved);
+            return TRUE;
+        }
+        case WM_COMMAND:
+            if ((HWND)lp == g_edit && (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS))
+                InvalidateRect(window, NULL, FALSE);
+            if ((HWND)lp == g_hTargetBtnWnd && HIWORD(wp) == BN_CLICKED) {
+                OpenSelectTargetDialog();
+                SetFocus(g_edit);
+                return 0;
+            }
+            break;
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC:
+            SetTextColor((HDC)wp, RGB(230,236,232));
+            if ((HWND)lp == g_edit) {
+                SetBkColor((HDC)wp, RGB(32,36,41));
+                SetDCBrushColor((HDC)wp, RGB(32,36,41));
+                return (LRESULT)GetStockObject(DC_BRUSH);
+            }
+            SetBkColor((HDC)wp, RGB(22,25,28));
+            return (LRESULT)g_background;
+    }
+    return DefWindowProcW(window, msg, wp, lp);
+}
+
+static void SubmitLine() {
+    wchar_t line[4097];
+    int n = GetWindowTextW(g_edit, line, 4097);
+    char data[16385];
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, line, n, data, sizeof(data)-1, NULL, NULL);
+    data[bytes++] = '\n';
+    DWORD written = 0;
+    if (!g_input || !WriteFile(g_input, data, bytes, &written, NULL) || written != (DWORD)bytes) {
+        AppendChat(L"\r\nEngine restarting. Try again shortly.\r\n");
+        return;
+    }
+    AppendChat(std::wstring(L"> ") + line + L"\r\n");
+    SetWindowTextW(g_edit, L"");
 }
 
 // Run on the host message thread so shutdown and restart cannot race.
@@ -210,6 +349,7 @@ void CheckEngine() {
         GetExitCodeProcess(g_hChildProcess, &code);
         CloseHandle(g_hChildProcess);
         g_hChildProcess = NULL;
+        CloseStreams();
         if (code == 0 || code == 0xC000013A) {
             g_bExiting = true;
             PostMessageW(g_hWndHost, WM_CLOSE, 0, 0);
@@ -223,67 +363,6 @@ void CheckEngine() {
     if (g_restartDelay < 15000) g_restartDelay = g_restartDelay >= 8000 ? 15000 : g_restartDelay * 2;
 }
 
-/* ─── Console Control Handler (Kernel-Level Close Trap) ─────────────────── */
-BOOL WINAPI ConsoleCtrlHandler(DWORD dwCtrlType) {
-    if (dwCtrlType == CTRL_CLOSE_EVENT || dwCtrlType == CTRL_C_EVENT || dwCtrlType == CTRL_BREAK_EVENT) {
-        if (!g_bExiting) {
-            // Intercept close event: lock & hide console to tray instead of terminating
-            ShowConsole(false);
-            return TRUE; // Signal handled to prevent process termination
-        }
-    }
-    return FALSE;
-}
-
-/* ─── Fail-Safe Hit-Testing for Close Button ('X') ───────────────────────── */
-bool IsPointInConsoleCloseButton(POINT pt) {
-    if (!g_hConsole || !IsWindow(g_hConsole) || !IsWindowVisible(g_hConsole)) return false;
-
-    RECT rc;
-    if (!GetWindowRect(g_hConsole, &rc)) return false;
-    if (!PtInRect(&rc, pt)) return false;
-
-    // Check 1: Non-blocking SendMessageTimeoutW (max 15ms to prevent hook timeouts)
-    DWORD_PTR hitResult = 0;
-    LRESULT lRes = SendMessageTimeoutW(
-        g_hConsole,
-        WM_NCHITTEST,
-        0,
-        MAKELPARAM(pt.x, pt.y),
-        SMTO_ABORTIFHUNG | SMTO_NORMAL,
-        15,
-        &hitResult
-    );
-    if (lRes != 0 && hitResult == HTCLOSE) {
-        return true;
-    }
-
-    // Check 2: Direct Geometric Fallback for Windows 10 & 11 Titlebar Close Box
-    int captionHeight = GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYFRAME) + 4;
-    int btnWidth = GetSystemMetrics(SM_CXSIZE) * 2;
-    if (btnWidth < 46) btnWidth = 46;
-
-    if (pt.y >= rc.top && pt.y <= (rc.top + captionHeight)) {
-        if (pt.x >= (rc.right - btnWidth) && pt.x <= rc.right) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-/* ─── Ensure Hooks are Active ────────────────────────────────────────────── */
-void EnsureHooksInstalled() {
-    if (g_bExiting) return;
-
-    if (!g_hMouseHook) {
-        g_hMouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, GetModuleHandle(NULL), 0);
-    }
-    if (!g_hKbdHook) {
-        g_hKbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandle(NULL), 0);
-    }
-}
-
 /* ─── Custom PIN Dialog Window Procedure (Card-Based Display) ────────────── */
 LRESULT CALLBACK PinDialogWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -292,18 +371,7 @@ LRESULT CALLBACK PinDialogWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
             g_szPinInput[0] = L'\0';
             g_bWrongFlash = false;
 
-            // Enable Windows 10/11 Dark Mode on titlebar
-            HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
-            if (hDwm) {
-                typedef HRESULT (WINAPI *DwmSetWindowAttributeProc)(HWND, DWORD, LPCVOID, DWORD);
-                DwmSetWindowAttributeProc fn = (DwmSetWindowAttributeProc)GetProcAddress(hDwm, "DwmSetWindowAttribute");
-                if (fn) {
-                    BOOL bDark = TRUE;
-                    fn(hWnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &bDark, sizeof(bDark));
-                    fn(hWnd, 19, &bDark, sizeof(bDark));
-                }
-                FreeLibrary(hDwm);
-            }
+            DarkTitleBar(hWnd);
             return 0;
         }
 
@@ -559,18 +627,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         return 0;
     }
 
-    // 2. Allocate dedicated native Windows Console
-    AllocConsole();
-    g_hConsole = GetConsoleWindow();
-
-    // Immediately hide the console window until initial PIN is validated
-    if (g_hConsole) {
-        ShowWindow(g_hConsole, SW_HIDE);
-    }
-
-    // Install Kernel-Level Console Control Handler
-    SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
-
     // Load custom app icon from resources
     HICON hAppIcon = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
     if (!hAppIcon) {
@@ -581,30 +637,44 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         hAppIconSmall = hAppIcon;
     }
 
-    if (g_hConsole) {
-        SetConsoleTitleW(L"glu");
-        SendMessageW(g_hConsole, WM_SETICON, ICON_BIG, (LPARAM)hAppIcon);
-        SendMessageW(g_hConsole, WM_SETICON, ICON_SMALL, (LPARAM)hAppIconSmall);
-
-        // Enable native ANSI escape codes and line editing in Windows Console
-        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-        if (hOut != INVALID_HANDLE_VALUE) {
-            DWORD dwMode = 0;
-            if (GetConsoleMode(hOut, &dwMode)) {
-                dwMode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_PROCESSED_OUTPUT;
-                SetConsoleMode(hOut, dwMode);
-            }
-        }
-
-        HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-        if (hIn != INVALID_HANDLE_VALUE) {
-            DWORD dwMode = 0;
-            if (GetConsoleMode(hIn, &dwMode)) {
-                dwMode |= ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
-                SetConsoleMode(hIn, dwMode);
-            }
-        }
+    g_background = CreateSolidBrush(RGB(22,25,28));
+    WNDCLASSEXW chat = {sizeof(chat)};
+    chat.hInstance = hInstance;
+    chat.lpfnWndProc = ChatProc;
+    chat.lpszClassName = L"GluChatWindow";
+    chat.hIcon = hAppIcon;
+    chat.hIconSm = hAppIconSmall;
+    chat.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    chat.hbrBackground = g_background;
+    RegisterClassExW(&chat);
+    g_hConsole = CreateWindowW(chat.lpszClassName, L"glu", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, 860, 540, NULL, NULL, hInstance, NULL);
+    if (!g_hConsole) { Cleanup(); return 1; }
+    DarkTitleBar(g_hConsole);
+    DWORD child = WS_CHILD | WS_VISIBLE;
+    g_history = CreateWindowW(L"EDIT", L"", child | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+        0,0,0,0, g_hConsole, NULL, hInstance, NULL);
+    g_hTargetBtnWnd = CreateWindowW(L"BUTTON", L"Select Target", child | BS_OWNERDRAW,
+        0,0,0,0, g_hConsole, NULL, hInstance, NULL);
+    g_edit = CreateWindowExW(0, L"EDIT", L"", child | ES_AUTOHSCROLL,
+        0,0,0,0, g_hConsole, NULL, hInstance, NULL);
+    if (!g_edit || !g_history || !g_hTargetBtnWnd) { Cleanup(); return 1; }
+    HMODULE themes = LoadLibraryW(L"uxtheme.dll");
+    if (themes) {
+        using SetTheme = HRESULT (WINAPI *)(HWND, LPCWSTR, LPCWSTR);
+        auto setTheme = (SetTheme)GetProcAddress(themes, "SetWindowTheme");
+        if (setTheme) setTheme(g_history, L"DarkMode_Explorer", NULL);
+        FreeLibrary(themes);
     }
+    g_font = CreateFontW(-16,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Consolas");
+    SendMessageW(g_history, WM_SETFONT, (WPARAM)g_font, FALSE);
+    SendMessageW(g_history, EM_SETLIMITTEXT, 1000000, 0);
+    SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_font, FALSE);
+    SendMessageW(g_edit, EM_SETLIMITTEXT, 4096, 0);
+    SendMessageW(g_hTargetBtnWnd, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), FALSE);
+    RECT area;
+    GetClientRect(g_hConsole, &area);
+    SendMessageW(g_hConsole, WM_SIZE, SIZE_RESTORED, MAKELPARAM(area.right, area.bottom));
 
     // 3. Create hidden message-only window for Tray notifications & menu
     WNDCLASSEXW wc = { sizeof(wc) };
@@ -633,15 +703,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_nid.uCallbackMessage = WM_APP_TRAY;
     g_nid.hIcon            = hAppIconSmall;
     wcscpy_s(g_nid.szTip, L"glu");
-    Shell_NotifyIconW(NIM_ADD, &g_nid);
-    g_bTrayActive = true;
+    g_bTrayActive = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
 
-    // 5. Install Low-Level Mouse & Keyboard Hooks
-    EnsureHooksInstalled();
-
-    // 6. Hook Health Watchdog Timer (checks hook validity every 1000ms)
-    SetTimer(g_hWndHost, IDT_HOOK_WATCHDOG, 200, NULL);
-    CreateTargetButton(hInstance);
+    if (!g_hWndHost || !g_bTrayActive || !SetTimer(g_hWndHost, IDT_ENGINE, 50, NULL)) {
+        Cleanup();
+        return 1;
+    }
 
     // 7. Forward any CLI arguments passed to glu.exe
     std::wstring cmdArgs;
@@ -691,6 +758,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_session = std::wstring(L"glu-") + sessionId;
     SetEnvironmentVariableW(L"GLU_SESSION", g_session.c_str());
     g_engineDirectory = appDir;
+    SetEnvironmentVariableW(L"GLU_NATIVE_WINDOW", L"1");
     g_engineCommand = targetCmd;
     if (!StartEngine()) {
         g_engineCommand.clear();
@@ -711,7 +779,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     // 11. Message Loop
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0)) {
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.hwnd == g_edit && msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            SubmitLine();
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -763,233 +835,25 @@ void OpenSelectTargetDialog() {
     }
 }
 
-/* ─── "Select Target" Floating Button Overlay for Console ────────────────── */
-void UpdateTargetButtonPosition() {
-    if (!g_hTargetBtnWnd || !IsWindow(g_hTargetBtnWnd)) return;
-
-    if (g_bIsLocked || !g_hConsole || !IsWindow(g_hConsole) ||
-        !IsWindowVisible(g_hConsole) || IsIconic(g_hConsole)) {
-        ShowWindow(g_hTargetBtnWnd, SW_HIDE);
-        return;
-    }
-
-    RECT rcClient = {0};
-    if (!GetClientRect(g_hConsole, &rcClient)) return;
-    POINT ptTopRight = { rcClient.right, rcClient.top };
-    ClientToScreen(g_hConsole, &ptTopRight);
-    const int btnW = 112;
-    const int btnH = 28;
-    const int marginX = 12;
-    const int marginY = 8;
-
-    SetWindowPos(
-        g_hTargetBtnWnd,
-        HWND_TOP,
-        ptTopRight.x - btnW - marginX,
-        ptTopRight.y + marginY,
-        btnW,
-        btnH,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING
-    );
-}
-
-LRESULT CALLBACK TargetBtnWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-        case WM_TIMER:
-            if (wParam == IDT_TARGET_POSITION) {
-                UpdateTargetButtonPosition();
-                return 0;
-            }
-            break;
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC hdc = BeginPaint(hWnd, &ps);
-            RECT rc;
-            GetClientRect(hWnd, &rc);
-
-            COLORREF bgCol = g_bTargetBtnHover ? RGB(72, 58, 86) : RGB(51, 51, 51);
-            COLORREF borderCol = g_bTargetBtnHover ? RGB(140, 118, 165) : RGB(90, 90, 90);
-
-            HBRUSH hBg = CreateSolidBrush(bgCol);
-            FillRect(hdc, &rc, hBg);
-            DeleteObject(hBg);
-
-            HPEN hPen = CreatePen(PS_SOLID, 1, borderCol);
-            HPEN hOldPen = (HPEN)SelectObject(hdc, hPen);
-            HBRUSH hOldBrush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
-            SelectObject(hdc, hOldBrush);
-            SelectObject(hdc, hOldPen);
-            DeleteObject(hPen);
-
-            HFONT hFont = CreateFontW(
-                15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
-            );
-            HFONT hOldFont = (HFONT)SelectObject(hdc, hFont);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, RGB(255, 255, 255));
-            DrawTextW(hdc, L"Select Target", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(hdc, hOldFont);
-            DeleteObject(hFont);
-
-            EndPaint(hWnd, &ps);
-            return 0;
-        }
-        case WM_MOUSEMOVE: {
-            if (!g_bTargetBtnHover) {
-                g_bTargetBtnHover = true;
-                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hWnd, 0 };
-                TrackMouseEvent(&tme);
-                InvalidateRect(hWnd, NULL, FALSE);
-            }
-            return 0;
-        }
-        case WM_MOUSELEAVE: {
-            g_bTargetBtnHover = false;
-            InvalidateRect(hWnd, NULL, FALSE);
-            return 0;
-        }
-        case WM_LBUTTONUP: {
-            OpenSelectTargetDialog();
-            return 0;
-        }
-        case WM_SETCURSOR: {
-            SetCursor(LoadCursorW(NULL, IDC_HAND));
-            return TRUE;
-        }
-    }
-    return DefWindowProcW(hWnd, msg, wParam, lParam);
-}
-
-void CALLBACK ConsoleWinEventProc(
-    HWINEVENTHOOK hWinEventHook,
-    DWORD event,
-    HWND hwnd,
-    LONG idObject,
-    LONG idChild,
-    DWORD dwEventThread,
-    DWORD dwmsEventTime
-) {
-    if (hwnd == g_hConsole && idObject == OBJID_WINDOW &&
-        (event == EVENT_OBJECT_LOCATIONCHANGE ||
-         event == EVENT_SYSTEM_MINIMIZESTART ||
-         event == EVENT_SYSTEM_MINIMIZEEND ||
-         event == EVENT_OBJECT_SHOW ||
-         event == EVENT_OBJECT_HIDE)) {
-        UpdateTargetButtonPosition();
-    }
-}
-
-void CreateTargetButton(HINSTANCE hInstance) {
-    WNDCLASSEXW wc = {0};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = TargetBtnWndProc;
-    wc.hInstance = hInstance;
-    wc.lpszClassName = L"GluTargetBtnClass";
-    RegisterClassExW(&wc);
-
-    g_hTargetBtnWnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"GluTargetBtnClass",
-        L"Select Target",
-        WS_POPUP,
-        0, 0, 112, 28,
-        g_hConsole,
-        NULL,
-        hInstance,
-        NULL
-    );
-
-    if (g_hConsole) {
-        DWORD conPid = 0;
-        GetWindowThreadProcessId(g_hConsole, &conPid);
-        g_hWinEventHook = SetWinEventHook(
-            EVENT_SYSTEM_MINIMIZESTART, EVENT_OBJECT_LOCATIONCHANGE,
-            NULL, ConsoleWinEventProc, conPid, 0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
-        );
-        // Window-location events are asynchronous. Refresh on the button's
-        // UI thread as well so the overlay stays attached while dragging.
-        SetTimer(g_hTargetBtnWnd, IDT_TARGET_POSITION, 1, NULL);
-    }
-}
-
-/* ─── Show / Hide Console (With Lock Tracking) ───────────────────────────── */
 void ShowConsole(bool show) {
-    if (!g_hConsole || !IsWindow(g_hConsole)) return;
-
+    if (!g_hConsole || g_bExiting) return;
+    g_bIsLocked = !show;
     if (show) {
-        g_bIsLocked = false;
-        ShowWindow(g_hConsole, SW_RESTORE);
+        ShowWindow(g_hConsole, IsIconic(g_hConsole) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(g_hConsole);
-        if (g_hTargetBtnWnd && IsWindow(g_hTargetBtnWnd)) {
-            ShowWindow(g_hTargetBtnWnd, SW_SHOWNOACTIVATE);
-        }
+        SetFocus(g_edit);
     } else {
-        if (g_bIsLocked) {
-            UpdateTargetButtonPosition();
-            return;
-        }
-        g_bIsLocked = true;
         ShowWindow(g_hConsole, SW_HIDE);
-        ShowTrayBalloon(L"glu", L"glu is locked in the background. Double-click tray icon to unlock.");
     }
-    UpdateTargetButtonPosition();
-}
-
-/* ─── Low-Level Mouse Hook (Intercepts clicking 'X' on Console) ──────────── */
-LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    if (nCode == HC_ACTION) {
-        MSLLHOOKSTRUCT* pMouse = (MSLLHOOKSTRUCT*)lParam;
-
-        if (wParam == WM_LBUTTONDOWN || wParam == WM_NCLBUTTONDOWN) {
-            if (IsPointInConsoleCloseButton(pMouse->pt)) {
-                g_bCloseMouseDown = true;
-                ShowConsole(false); // Locks and hides to tray
-                return 1;           // Drop mouse down so conhost never terminates!
-            }
-        } else if (wParam == WM_LBUTTONUP || wParam == WM_NCLBUTTONUP) {
-            if (g_bCloseMouseDown || IsPointInConsoleCloseButton(pMouse->pt)) {
-                g_bCloseMouseDown = false;
-                ShowConsole(false); // Locks and hides to tray
-                return 1;           // Drop mouse up
-            }
-        }
-    }
-    return CallNextHookEx(g_hMouseHook, nCode, wParam, lParam);
-}
-
-/* ─── Low-Level Keyboard Hook (Intercepts Alt+F4 on Console) ─────────────── */
-LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    if (nCode == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
-        KBDLLHOOKSTRUCT* pKbd = (KBDLLHOOKSTRUCT*)lParam;
-        if (pKbd->vkCode == VK_F4 && (pKbd->flags & LLKHF_ALTDOWN)) {
-            if (GetForegroundWindow() == g_hConsole) {
-                ShowConsole(false); // Locks and hides to tray
-                return 1;           // Drop Alt+F4
-            }
-        }
-        // Intercept Alt+Space system menu shortcut
-        if (pKbd->vkCode == VK_SPACE && (pKbd->flags & LLKHF_ALTDOWN)) {
-            if (GetForegroundWindow() == g_hConsole) {
-                ShowConsole(false); // Locks and hides to tray
-                return 1;
-            }
-        }
-    }
-    return CallNextHookEx(g_hKbdHook, nCode, wParam, lParam);
 }
 
 /* ─── Tray Host Window Procedure ─────────────────────────────────────────── */
 LRESULT CALLBACK TrayHostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_TIMER: {
-            if (wParam == IDT_HOOK_WATCHDOG && !g_bExiting) {
+            if (wParam == IDT_ENGINE && !g_bExiting) {
+                ReadEngine();
                 CheckEngine();
-                EnsureHooksInstalled();
-                UpdateTargetButtonPosition();
             }
             return 0;
         }
@@ -1068,22 +932,9 @@ void Cleanup() {
     }
 
     if (g_hWndHost) {
-        KillTimer(g_hWndHost, IDT_HOOK_WATCHDOG);
+        KillTimer(g_hWndHost, IDT_ENGINE);
     }
-
-    if (g_hMouseHook) {
-        UnhookWindowsHookEx(g_hMouseHook);
-        g_hMouseHook = NULL;
-    }
-
-    if (g_hKbdHook) {
-        UnhookWindowsHookEx(g_hKbdHook);
-        g_hKbdHook = NULL;
-    }
-    if (g_hWinEventHook) {
-        UnhookWinEvent(g_hWinEventHook);
-        g_hWinEventHook = NULL;
-    }
+    CloseStreams();
 
     if (g_bTrayActive) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
@@ -1109,9 +960,11 @@ void Cleanup() {
     }
 
     if (g_hConsole) {
-        FreeConsole();
+        DestroyWindow(g_hConsole);
         g_hConsole = NULL;
     }
+    if (g_font) DeleteObject(g_font);
+    if (g_background) DeleteObject(g_background);
 
     if (g_hSingleMutex) {
         CloseHandle(g_hSingleMutex);

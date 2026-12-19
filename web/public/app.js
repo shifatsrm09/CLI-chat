@@ -34,14 +34,8 @@ const state = {
 const elements = {
   lobbyScreen: document.getElementById("lobby-screen"),
   chatScreen: document.getElementById("chat-screen"),
-  joinForm: document.getElementById("join-form"),
-  hostForm: document.getElementById("host-form"),
   joinRoomInput: document.getElementById("join-room"),
   joinUserInput: document.getElementById("join-user"),
-  hostRoomInput: document.getElementById("host-room"),
-  hostUserInput: document.getElementById("host-user"),
-  tabJoin: document.getElementById("tab-join"),
-  tabHost: document.getElementById("tab-host"),
   activeRoomCode: document.getElementById("active-room-code"),
   statusDot: document.getElementById("status-dot"),
   statusText: document.getElementById("status-text"),
@@ -108,16 +102,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   const savedUser = localStorage.getItem("cfat_username") || "";
   if (savedUser) {
     elements.joinUserInput.value = savedUser;
-    elements.hostUserInput.value = savedUser;
   }
-
-  elements.hostRoomInput.value = generateRoomCode();
 
   const urlParams = new URLSearchParams(window.location.search);
   const roomParam = urlParams.get("room");
   if (roomParam) {
     elements.joinRoomInput.value = roomParam.toUpperCase().trim();
-    switchTab("join");
     elements.joinUserInput.focus();
   }
 
@@ -135,44 +125,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 });
 
-// UI TAB SWITCHER
-function switchTab(tab) {
-  if (tab === "join") {
-    elements.tabJoin.classList.add("active");
-    elements.tabHost.classList.remove("active");
-    elements.joinForm.classList.remove("hidden");
-    elements.hostForm.classList.add("hidden");
-  } else {
-    elements.tabHost.classList.add("active");
-    elements.tabJoin.classList.remove("active");
-    elements.hostForm.classList.remove("hidden");
-    elements.joinForm.classList.add("hidden");
-  }
-}
-
-function generateRoomCode() {
-  const num = Math.floor(1000 + Math.random() * 9000);
-  return String(num);
-}
-
-function generateNewRoomCode() {
-  elements.hostRoomInput.value = generateRoomCode();
-}
-
-// FORM HANDLERS
 function handleJoin(e) {
   e.preventDefault();
   const room = elements.joinRoomInput.value.trim().toUpperCase();
   const user = elements.joinUserInput.value.trim();
-  if (!room || !user) return showToast("Enter room code and handle");
-  enterRoom(room, user);
-}
-
-function handleHost(e) {
-  e.preventDefault();
-  const room = elements.hostRoomInput.value.trim().toUpperCase();
-  const user = elements.hostUserInput.value.trim();
-  if (!room || !user) return showToast("Enter room code and handle");
+  if (!room || !user) return showToast("Enter a username and room");
   enterRoom(room, user);
 }
 
@@ -216,8 +173,16 @@ function heartbeatEvent(kind, message) {
   appendLogLine(heartbeatLines, line);
 }
 
-function logEvent(message) {
-  appendLogLine(historyLines, document.createTextNode(new Date().toISOString() + "  " + message + "\n"));
+function logEvent(message, kind = "info") {
+  const now = new Date();
+  const line = document.createElement("span");
+  line.className = kind;
+  line.title = now.toLocaleString();
+  const time = document.createElement("time");
+  time.dateTime = now.toISOString();
+  time.textContent = now.toTimeString().slice(0, 8) + "  ";
+  line.append(time, message + "\n");
+  appendLogLine(historyLines, line);
 }
 
 function appendLogLine(lines, line) {
@@ -243,7 +208,9 @@ activityPanel.addEventListener("toggle", () => {
 });
 
 function downloadActivity() {
-  const url = URL.createObjectURL(new Blob(["Activity log\n", historyLines.textContent,
+  const activity = Array.from(historyLines.children, line =>
+    line.firstChild.dateTime + "  " + line.lastChild.textContent).join("");
+  const url = URL.createObjectURL(new Blob(["Activity log\n", activity,
     "\nHeartbeat\n", heartbeatLines.textContent], { type: "text/plain" }));
   triggerDownload(url, "chat-activity.txt");
   setTimeout(() => URL.revokeObjectURL(url), 10000);
@@ -270,7 +237,8 @@ function retryConnection(reason) {
   }
   if (!state.room || state.usernameTaken) return;
   const delay = Math.min(1000 * 2 ** state.reconnectAttempts++, 15000);
-  logEvent(reason + " · retry in " + delay / 1000 + "s");
+  heartbeatEvent("error", reason);
+  logEvent(`${reason} · automatic retry #${state.reconnectAttempts} in ${delay / 1000}s`, "error");
   setStatus("connecting", "Reconnecting…");
   retryTimer = setTimeout(connectWebSocket, delay);
 }
@@ -280,7 +248,7 @@ function connectWebSocket() {
   clearInterval(pingTimer);
   clearTimeout(connectDeadline);
   state.joined = false;
-  logEvent("Connecting to room " + state.room);
+  logEvent(`${state.hasJoinedRoom ? "Reconnecting" : "Connecting"} to room ${state.room} as ${state.username}`);
   setStatus("connecting", "Connecting...");
 
   // Cleanly close any pre-existing socket to prevent duplicate events
@@ -357,12 +325,12 @@ function connectWebSocket() {
   state.ws.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data);
-      if (data.action?.startsWith("file_")) {
-        logEvent(`← ${data.fromUser || data.user} ${data.action} ${data.id} ${data.filename || ""} ${data.index ?? ""} ${data.reason || ""}`);
+      if (data.action === "file_request_chunks") {
+        logEvent(`${data.fromUser || data.user} requested ${data.missing?.length || 0} missing chunks · ${state.outgoingTransfers[data.id]?.filename || data.id}`, "pending");
       }
       handleIncomingPacket(data);
     } catch (err) {
-      logEvent("Packet error · " + err.message);
+      logEvent("Packet error · " + err.message, "error");
     }
   };
 
@@ -389,7 +357,7 @@ function connectWebSocket() {
     retryConnection("Socket closed " + event.code + " " + event.reason);
   };
 
-  state.ws.onerror = () => logEvent("WebSocket error");
+  state.ws.onerror = () => logEvent("WebSocket error", "error");
 }
 
 function handleIncomingPacket(packet) {
@@ -405,7 +373,10 @@ function handleIncomingPacket(packet) {
       if (!state.joined) {
         state.joined = true;
         setStatus("connected", "Connected");
-        logEvent("Room joined");
+        const rejoined = state.hasJoinedRoom;
+        logEvent(`You ${rejoined ? "reconnected automatically to" : "joined"} room ${state.room} as ${state.username}`, "confirmed");
+        logEvent("Online · " + state.participants.join(", "));
+        if (rejoined) state.ws.send(JSON.stringify({ type: "action", action: "peer_reconnected", excludeSelf: true }));
         for (const t of Object.values(state.incomingTransfers)) {
           if (!t.finalized) requestMissingChunks(t);
         }
@@ -420,21 +391,22 @@ function handleIncomingPacket(packet) {
       break;
 
     case "user_joined":
-      logEvent(packet.user + " joined");
+      logEvent(`${packet.user} joined room ${state.room} · ${packet.users?.length ?? 0} online`, "confirmed");
       updateParticipants(packet.users || []);
       renderSystemMessage(`${packet.user} entered the room`);
       playChime("join");
       break;
 
     case "user_left":
-      logEvent(packet.user + " left");
+      logEvent(`${packet.user} left room ${state.room} · ${packet.users?.length ?? 0} online`);
+      pendingPeers.delete(packet.user);
       updateParticipants(packet.users || []);
       renderSystemMessage(`${packet.user} left the room`);
       cleanupUserFileTransfers(packet.user);
       break;
 
     case "error":
-      logEvent("Server error · " + packet.error);
+      logEvent("Server error · " + (packet.error || packet.message || packet.code), "error");
       if (packet.code === "USERNAME_TAKEN") {
         state.usernameTaken = true;
         showToast(packet.error || "Handle already taken in this room.");
@@ -464,6 +436,9 @@ function handleActionPacket(packet) {
   const action = packet.action;
 
   switch (action) {
+    case "peer_reconnected":
+      if (sender && sender !== state.username) logEvent(sender + " reconnected automatically", "confirmed");
+      break;
     case "peer_ping":
       if (sender && sender !== state.username && Number.isSafeInteger(packet.id)) {
         heartbeatEvent("received", "↓ " + sender + " → you");
@@ -472,7 +447,7 @@ function handleActionPacket(packet) {
       break;
     case "peer_pong":
       if (packet.id === lastPing && pendingPeers.delete(sender)) {
-        heartbeatEvent("confirmed", "✓ " + sender + " replied · " + (Date.now() - lastPing) + " ms");
+        heartbeatEvent("received", "✓ " + sender + " replied · " + (Date.now() - lastPing) + " ms");
       }
       break;
     case "whisper":
@@ -769,7 +744,6 @@ function sendPart(ws, part) {
   if (ws !== state.ws || ws.readyState !== WebSocket.OPEN) return false;
   try {
     ws.send(JSON.stringify({ type: "action", ...part }));
-    logEvent(`→ ${part.to || "room"} ${part.action} ${part.id} ${part.filename || ""} ${part.index ?? ""}`);
     return true;
   } catch {
     retryConnection("File send interrupted");
@@ -783,7 +757,7 @@ function finishDelivery(t, label) {
   clearTimeout(t.retry);
   const raw = state.fileRegistry[t.id]?.rawBytes;
   updateOutgoingFileCardDone(t.cardEl, label, t.id, t.filename, isTextFile(t.filename, raw || t.payload));
-  logEvent(t.filename + " · " + label);
+  logEvent(t.filename + " · " + label, t.failed ? "error" : t.waiting.size ? "pending" : "info");
   scheduleTransferPruning(t.id);
 }
 
@@ -797,7 +771,9 @@ function recordDelivery(packet, peer) {
   const line = document.createElement("div");
   line.textContent = peer + " · " + result + (packet.reason ? " · " + packet.reason : "");
   t.status.appendChild(line);
-  logEvent(t.filename + " · " + line.textContent);
+  const detail = packet.result === "failed" ? "reported a transfer failure for" : "confirmed receipt of";
+  logEvent(`${peer} ${detail} ${t.filename} · ${result}${packet.reason ? " · " + packet.reason : ""}`,
+    packet.result === "failed" ? "error" : "confirmed");
   if (!t.waiting.size) finishDelivery(t, t.failed ? "Delivery failed for some recipients" : "Delivery confirmed");
 }
 
@@ -822,6 +798,7 @@ function retryDelivery(t) {
     return peers.every(to => !t.waiting.has(to) || sendPart(socket, { ...part, to }));
   }
   if (!transmit({ action: "file_offer", id, filename, size, compressed, totalChunks, sha256 })) return;
+  logEvent(`${initial ? "Sending" : "Retry #" + (attempt - 1)} · ${filename} (${humanSize(size)}) → ${peers.join(", ")}`, "sent");
   let index = 0;
   function tick() {
     if (socket !== state.ws || t.finished || attempt !== t.attempts || state.outgoingTransfers[id] !== t) return;
@@ -831,6 +808,7 @@ function retryDelivery(t) {
     }
     if (index === totalChunks) {
       if (!transmit({ action: "file_done", id, totalChunks })) return;
+      logEvent(`Sent ${filename} · awaiting confirmation from ${[...t.waiting].join(", ")}`, "pending");
       updateFileCardStatus(t.cardEl, "Awaiting confirmation · " + [...t.waiting].join(", "), 100);
       t.retry = setTimeout(() => retryDelivery(t), 8000);
       return;
@@ -839,6 +817,9 @@ function retryDelivery(t) {
     const d = uint8ToBase64(t.payload.subarray(start, start + WEB_FILE_SLICE));
     if (!transmit({ action: "file_chunk", id, index, i: index, n: totalChunks, d })) return;
     index++;
+    if (index % 32 === 0 && index < totalChunks) {
+      logEvent(`Sending ${filename} · ${index}/${totalChunks} chunks`);
+    }
     updateFileCardStatus(t.cardEl, "Sending · attempt " + attempt, Math.round(index * 100 / totalChunks));
     t.retry = setTimeout(tick, WEB_CHUNK_PACE_MS);
   }
@@ -848,7 +829,11 @@ function retryDelivery(t) {
 
 function handlePeerFileAccept(packet) {
   const transfer = state.outgoingTransfers[packet.id];
-  if (transfer) transfer.acceptedBy.add(packet.fromUser || packet.user);
+  const peer = packet.fromUser || packet.user;
+  if (transfer && transfer.waiting.has(peer)) {
+    transfer.acceptedBy.add(peer);
+    logEvent(`${peer} accepted ${transfer.filename} · awaiting receipt`);
+  }
 }
 
 function handlePeerFileReject(packet) {
@@ -856,7 +841,10 @@ function handlePeerFileReject(packet) {
   const transfer = state.outgoingTransfers[packet.id];
   if (!transfer) return;
   const peer = packet.fromUser || packet.user;
-  if (peer) transfer.acceptedBy.delete(peer);
+  if (peer) {
+    transfer.acceptedBy.delete(peer);
+    recordDelivery({ id: packet.id, result: "failed", reason: "Declined by recipient" }, peer);
+  }
 }
 
 function handlePeerFileRequestChunks(packet) {
@@ -921,6 +909,7 @@ function handleIncomingFileOffer(packet) {
   if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return;
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE ||
       !Number.isInteger(totalChunks) || totalChunks < 0 || totalChunks > 320 || (!totalChunks && size)) {
+    logEvent(`Rejected ${filename} from ${sender} · invalid size or over 5 MiB`, "error");
     sendPart(state.ws, { action: "file_receipt", id, to: sender, result: "failed", reason: "Invalid size or over 5 MiB" });
     return;
   }
@@ -947,6 +936,7 @@ function handleIncomingFileOffer(packet) {
     retryCount: 0,
   };
   state.incomingTransfers[id] = transfer;
+  logEvent(`${sender} is sending ${filename} · ${humanSize(size)} · ${totalChunks} chunks`, "received");
 
   transfer.cardEl = renderIncomingFileCard(transfer);
   playChime("msg");
@@ -1019,6 +1009,9 @@ function handleIncomingFileChunk(packet) {
   t.retryCount = 0;
   t.chunks[idx] = chunkBuf;
   t.receivedChunks++;
+  if (t.receivedChunks % 32 === 0 && t.receivedChunks < t.totalChunks) {
+    logEvent(`Receiving ${t.filename} from ${t.from} · ${t.receivedChunks}/${t.totalChunks} chunks`);
+  }
 
   const pct = Math.round((t.receivedChunks / t.totalChunks) * 100);
   const approxBytes = Math.min(t.size, Math.round((t.receivedChunks / t.totalChunks) * t.size));
@@ -1072,6 +1065,7 @@ function requestMissingChunks(t) {
     return;
   }
 
+  logEvent(`Requesting ${missing.length} missing chunks of ${t.filename} from ${t.from} · retry #${t.retryCount}`, "pending");
   updateFileCardStatus(
     t.cardEl,
     `Recovering ${missing.length} missing parts (retry ${t.retryCount})...`,
@@ -1093,6 +1087,8 @@ function handlePeerFileCancel(packet) {
   const id = packet.id;
   const t = state.incomingTransfers[id];
   if (t) {
+    clearTimeout(t.watchdogTimer);
+    logEvent(`${t.from} cancelled ${t.filename}`, "pending");
     updateFileCardDone(t.cardEl, "Transfer cancelled by sender");
     delete state.incomingTransfers[id];
   }
@@ -1106,6 +1102,7 @@ function incomingReceipt(t, result, reason) {
 }
 
 function failIncoming(t, reason) {
+  logEvent(`Could not receive ${t.filename} from ${t.from} · ${reason}`, "error");
   t.finalized = true;
   updateFileCardDone(t.cardEl, reason);
   incomingReceipt(t, "failed", reason);
@@ -1165,6 +1162,7 @@ async function finalizeIncomingFile(t) {
 
   updateFileCardReady(t.cardEl, t.filename, humanSize(finalBytes.length), blobUrl, t.id, isText);
   playChime("msg");
+  logEvent(`You received ${t.filename} from ${t.from} · ${humanSize(finalBytes.length)}`, "confirmed");
   incomingReceipt(t, "received");
   showToast(`File ready: ${t.filename}`);
 }
@@ -1173,6 +1171,7 @@ function cleanupUserFileTransfers(peerName) {
   for (const [id, t] of Object.entries(state.incomingTransfers)) {
     if (t.from === peerName && !t.finalized) {
       clearTimeout(t.watchdogTimer);
+      logEvent(`Interrupted · ${t.filename} from ${peerName} · ${t.receivedChunks}/${t.totalChunks} chunks`, "pending");
       updateFileCardDone(t.cardEl, `${peerName} disconnected`);
       delete state.incomingTransfers[id];
     }
@@ -1623,6 +1622,7 @@ function setStatus(type, label) {
 }
 
 function leaveRoom() {
+  logEvent("You left room " + state.room);
   if (state.isCaptureArmed) {
     stopCaptureDevice();
   }

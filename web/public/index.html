@@ -30,56 +30,26 @@
         </div>
       </header>
 
-      <nav class="segmented-control" aria-label="Room access mode">
-        <button id="tab-join" class="tab-btn active" type="button" onclick="switchTab('join')">Join Room</button>
-        <button id="tab-host" class="tab-btn" type="button" onclick="switchTab('host')">Host Room</button>
-      </nav>
-
-      <!-- JOIN ROOM FORM -->
       <form id="join-form" class="auth-form" onsubmit="handleJoin(event)">
         <div class="field">
-          <label for="join-room">Room Code</label>
+          <label for="join-user">Username</label>
+          <input type="text" id="join-user" placeholder="Enter username" required autocomplete="username" maxlength="24">
+        </div>
+        <div class="field">
+          <label for="join-room">Room</label>
           <input type="text" id="join-room" placeholder="4821" required autocomplete="off" spellcheck="false" maxlength="24">
         </div>
-        <div class="field">
-          <label for="join-user">Your Name</label>
-          <input type="text" id="join-user" placeholder="Enter handle" required autocomplete="name" maxlength="24">
-        </div>
         <button type="submit" class="primary-btn">
-          <span>Enter Room</span>
+          <span>Join</span>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
         </button>
       </form>
 
-      <!-- HOST ROOM FORM -->
-      <form id="host-form" class="auth-form hidden" onsubmit="handleHost(event)">
-        <div class="field">
-          <label for="host-room">Room Code</label>
-          <div class="field-composite">
-            <input type="text" id="host-room" placeholder="4821" required autocomplete="off" spellcheck="false" maxlength="24">
-            <button type="button" class="btn-addon" onclick="generateNewRoomCode()" title="Generate new code" aria-label="Generate new code">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
-            </button>
-          </div>
-        </div>
-        <div class="field">
-          <label for="host-user">Your Name</label>
-          <input type="text" id="host-user" placeholder="Enter handle" required autocomplete="name" maxlength="24">
-        </div>
-        <button type="submit" class="primary-btn">
-          <span>Create & Connect</span>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
-        </button>
-      </form>
-
-      <footer class="lobby-meta">
-        <span>Persistent room memory · Cloudflare Durable Objects</span>
-      </footer>
     </div>
 
     <!-- BOTTOM ACTIONS (Download GLU & View on GitHub - CLI-chat badge style) -->
     <nav class="lobby-bottom-bar" aria-label="Desktop application and source code">
-      <a href="https://github.com/shifatsrm09/CLI-chat/releases/latest/download/glu.exe" class="badge-pill-btn btn-glu" title="Download Standalone Windows Desktop GLU (glu.exe)" target="_blank" rel="noopener noreferrer">
+      <a href="https://github.com/shifatsrm09/CLI-chat/releases/download/v1.0.0/glu.exe" class="badge-pill-btn btn-glu" title="Download Standalone Windows Desktop GLU (glu.exe)" target="_blank" rel="noopener noreferrer">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
           <path d="M7 10l5 5 5-5"></path>
           <line x1="12" y1="3" x2="12" y2="15"></line>

@@ -58,7 +58,7 @@ const BAR_WIDTH              = 24;
 
 /* ─── ANSI colours (no dependencies) ───────────────────────────── */
 
-const c = STEALTH
+const c = STEALTH || process.env.GLU_NATIVE_WINDOW
     ? new Proxy({}, { get: () => "" })
     : {
         reset:   "\x1b[0m",
@@ -87,6 +87,7 @@ const CLIENT_INSTANCE_ID = "cli-" + crypto.createHash("sha256")
 let usernameTaken    = false;
 
 let connected        = false;
+let lastJoinedRoom   = null;
 let quitting         = false;
 let rl               = null;
 let connectTimer     = null;
@@ -276,7 +277,7 @@ function updatePrompt() {
 }
 
 function promptInput(preserveCursor = false) {
-    if (!rl || quitting) return;
+    if (!rl || quitting || process.env.GLU_NATIVE_WINDOW) return;
     rl.prompt(preserveCursor);
 }
 
@@ -389,6 +390,10 @@ function handleWebFrame(attempt, raw) {
             attempt.completed = true;
             attempt.joined = true;
             connected = true;
+            if (attempt.reconnect && lastJoinedRoom === room) {
+                sendWebAction({ action: "peer_reconnected", excludeSelf: true });
+            }
+            lastJoinedRoom = room;
             finishConnectProgress();
             print(`${c.green}[System] Connected · Room ${room} · User ${username}${c.reset}`);
             promptInput();

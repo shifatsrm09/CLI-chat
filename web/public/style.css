@@ -171,37 +171,6 @@ body {
   margin-top: 2px;
 }
 
-/* Segmented Control */
-.segmented-control {
-  display: flex;
-  background: var(--bg-input);
-  border: 1px solid var(--border-line);
-  border-radius: var(--radius-sm);
-  padding: 2px;
-}
-
-.tab-btn {
-  flex: 1;
-  background: transparent;
-  border: none;
-  color: var(--text-muted);
-  padding: 7px 10px;
-  font-size: 0.78rem;
-  font-weight: 600;
-  cursor: pointer;
-  border-radius: var(--radius-sm);
-  transition: all 0.15s ease;
-}
-
-.tab-btn:hover {
-  color: var(--text-bright);
-}
-
-.tab-btn.active {
-  background: var(--bg-surface-elevated);
-  color: var(--text-bright);
-}
-
 /* Auth Forms */
 .auth-form {
   display: flex;
@@ -236,33 +205,6 @@ body {
 
 .field input:focus {
   border-color: var(--border-active);
-}
-
-.field-composite {
-  display: flex;
-  gap: 6px;
-}
-
-.field-composite input {
-  flex: 1;
-}
-
-.btn-addon {
-  background: var(--bg-input);
-  border: 1px solid var(--border-line);
-  border-radius: var(--radius-sm);
-  color: var(--text-muted);
-  padding: 0 11px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: all 0.15s;
-}
-
-.btn-addon:hover {
-  color: var(--text-bright);
-  border-color: var(--text-tertiary);
 }
 
 .primary-btn {
@@ -362,13 +304,6 @@ body {
 
 .badge-pill-btn:active {
   filter: brightness(0.92);
-}
-
-.lobby-meta {
-  text-align: center;
-  font-size: 0.69rem;
-  color: var(--text-tertiary);
-  letter-spacing: 0.02em;
 }
 
 /* ============================================================
@@ -1270,9 +1205,13 @@ body {
 .heartbeat-panel { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 #heartbeat-status { padding: 10px 14px; font: 12px/1.5 Consolas, monospace; color: var(--text-muted); }
 #heartbeat-lines { margin: 0; }
-#heartbeat-lines .sent { color: #79baff; }
-#heartbeat-lines .received { color: #ff8585; }
-#heartbeat-lines .confirmed { color: #61df9e; }
+#activity-lines > span { display: block; padding: 5px 0; border-bottom: 1px solid var(--border-line); }
+#activity-lines time { color: var(--text-muted); }
+#activity .sent { color: #79baff; }
+#activity .received { color: #f8a4d7; }
+#activity .confirmed { color: #61df9e; }
+#activity .pending { color: #efbf76; }
+#activity .error { color: #ff8585; }
 @media (max-width: 959px) {
   #activity-lines { margin-bottom: 16px; }
 }
