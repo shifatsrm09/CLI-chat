@@ -49,7 +49,7 @@ const MAX_USERNAME_LEN       = 24;
 const MAX_ROOM_NAME_LEN      = 35;
 const WEB_FILE_SLICE         = 16 * 1024; // 16 KB raw payload per chunk (< 32KB/64KB frame limits)
 const WEB_CHUNK_PACE_MS      = 25;        // 25ms pacing (~40 msgs/sec, fast and smooth under 800/5s limit)
-const WEB_PING_INTERVAL_MS   = 25_000;    // Cloudflare Worker keepalive ping
+const WEB_PING_INTERVAL_MS   = 3_000;     // Cloudflare Worker keepalive ping
 const CONNECT_TIMEOUT_MS     = 15_000;
 const CONNECT_MAX            = 97;
 const CONNECT_DURATION       = 15_000;
@@ -117,7 +117,19 @@ let targetPendingUpdateTimer = null;
 let pendingStartupTarget = null;
 const session = process.env.GLU_SESSION;
 const statePath = session && path.join(require("os").tmpdir(), session + ".json");
-const MAX_FILE = 128 * 1024 * 1024;
+const MAX_FILE = 5 * 1024 * 1024;
+const receipts = new Map();
+
+// Repeated offers can recover a lost confirmation without writing the file twice.
+function reportReceipt(from, id, result, reason = "") {
+    const reply = { action: "file_receipt", to: from, id, result, reason };
+    const key = JSON.stringify([from, id]);
+    receipts.set(key, reply);
+    setTimeout(() => {
+        if (receipts.get(key) === reply) receipts.delete(key);
+    }, 180_000).unref();
+    sendWebAction(reply);
+}
 
 function saveSession() {
     if (!statePath || !rl) return;
@@ -311,32 +323,20 @@ function connect(isReconnect = false) {
                 return;
             }
 
-            attempt.completed = true;
-            if (attempt.timeoutTimer) {
-                clearTimeout(attempt.timeoutTimer);
-                attempt.timeoutTimer = null;
-            }
-
-            connected = true;
             usernameTaken = false;
             attempt.lastReply = Date.now();
-            finishConnectProgress();
-
-            print(
-                `${c.green}[System] Connected to api.cfat.site | ` +
-                `Room: ${c.bold}${c.cyan}${room}${c.reset}${c.green} | ` +
-                `User: ${c.bold}${username}${c.reset}`
-            );
-            promptInput();
 
             webPingTimer = setInterval(() => {
                 if (connectionAttempt !== attempt) return;
-                if (Date.now() - attempt.lastReply >= 3 * WEB_PING_INTERVAL_MS) {
+                if (Date.now() - attempt.lastReply >= 5 * WEB_PING_INTERVAL_MS) {
                     handleConnectionDrop(attempt, "Heartbeat timed out");
                     return;
                 }
                 try {
                     ws.send(JSON.stringify({ type: "ping" }));
+                    if (attempt.joined && roomUsers.size > 1) {
+                        sendWebAction({ action: "peer_ping", id: Date.now(), excludeSelf: true });
+                    }
                 } catch (err) {
                     handleConnectionDrop(attempt, err.message);
                 }
@@ -385,7 +385,13 @@ function handleWebFrame(attempt, raw) {
     // 1. Room State (initial snapshot)
     if (msg.type === "room_state") {
         if (!attempt.joined) {
+            clearTimeout(attempt.timeoutTimer);
+            attempt.completed = true;
             attempt.joined = true;
+            connected = true;
+            finishConnectProgress();
+            print(`${c.green}[System] Connected · Room ${room} · User ${username}${c.reset}`);
+            promptInput();
             resumeTransfers();
             handleTargetFileUpdate();
         }
@@ -518,6 +524,11 @@ function handleWebActionPayload(msg) {
     const action = String(msg.action || "");
 
     switch (action) {
+        case "peer_ping":
+            if (sender && sender !== username && Number.isSafeInteger(msg.id)) {
+                sendWebAction({ action: "peer_pong", id: msg.id, to: sender });
+            }
+            break;
         case "whisper": {
             if (sender && msg.message) {
                 if (sender.toLowerCase() === username.toLowerCase()) break;
@@ -535,9 +546,17 @@ function handleWebActionPayload(msg) {
 
             if (!id || !sender || sender.toLowerCase() === username.toLowerCase()) break;
 
+            const receipt = receipts.get(JSON.stringify([sender, id]));
+            if (receipt) {
+                sendWebAction(receipt);
+                break;
+            }
             if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE ||
-                !Number.isInteger(chunks) || chunks < 0 || chunks > 32768 ||
-                (chunks === 0 && size !== 0)) break;
+                !Number.isInteger(chunks) || chunks < 0 || chunks > 320 ||
+                (chunks === 0 && size !== 0)) {
+                reportReceipt(sender, id, "failed", "Invalid transfer or over 5 MiB");
+                break;
+            }
             const existing = incomingTransfers.get(id);
             if (existing) {
                 if (existing.from === sender) sendWebAction({ action: "file_accept", to: sender, id });
@@ -550,6 +569,7 @@ function handleWebActionPayload(msg) {
                 id,
                 filename,
                 target: targetFilePath,
+                sha256: msg.sha256,
                 size,
                 compressed,
                 totalChunks: chunks,
@@ -570,6 +590,12 @@ function handleWebActionPayload(msg) {
             } else {
                 resetIncomingWatchdog(transfer);
             }
+            break;
+        }
+
+        case "file_receipt": {
+            const sent = recentOutgoingTransfers.get(msg.id) || outgoingTransfers.get(msg.id);
+            if (sent) print(`[Delivery] ${sender} · ${sent.filename} · ${msg.result} ${msg.reason || ""}`);
             break;
         }
 
@@ -646,6 +672,7 @@ function handleWebActionPayload(msg) {
 
             const chunkBuf = Buffer.from(b64, "base64");
             if (transfer.receivedEncodedBytes + chunkBuf.length > MAX_FILE) {
+                reportReceipt(transfer.from, transfer.id, "failed", "Over 5 MiB");
                 clearTimeout(transfer.watchdogTimer);
                 incomingTransfers.delete(transfer.id);
                 if (incomingFile === transfer) incomingFile = null;
@@ -900,7 +927,7 @@ function setTargetFile(filepath, previousHash = "") {
     if (resolved) {
         try {
             const stat = fs.statSync(resolved);
-            if (!stat.isFile() || stat.size > MAX_FILE) throw Error("Choose a regular file up to 128 MiB");
+            if (!stat.isFile() || stat.size > MAX_FILE) throw Error("Choose a regular file up to 5 MiB");
             hash = previousHash || crypto.createHash("sha256").update(fs.readFileSync(resolved)).digest("hex");
             // Follow the pathname even when an editor replaces the file on save.
             watcher = () => {
@@ -935,7 +962,8 @@ function handleTargetFileUpdate() {
     }
     try {
         const stat = fs.statSync(targetFilePath);
-        if (!stat.isFile() || stat.size > MAX_FILE) return;
+        if (!stat.isFile()) return;
+        if (stat.size > MAX_FILE) return print("[Target] File exceeds 5 MiB. Save a smaller file to resume.");
         const raw = fs.readFileSync(targetFilePath);
         const hash = crypto.createHash("sha256").update(raw).digest("hex");
         if (hash === targetLastFileHash) return;
@@ -980,7 +1008,7 @@ function sendFile(filepath) {
 function sendWebFile(filepath, stat, data, targetHash) {
     try {
         const filename = path.basename(filepath);
-        if (stat.size > MAX_FILE) throw Error("File exceeds 128 MiB");
+        if (stat.size > MAX_FILE) throw Error("File exceeds 5 MiB");
         const rawBuffer = data || fs.readFileSync(filepath);
         const deflated = zlib.deflateRawSync(rawBuffer);
         const useCompressed = deflated.length < rawBuffer.length;
@@ -1032,6 +1060,7 @@ function pauseTransfers(retrying) {
     }
     for (const transfer of incomingTransfers.values()) clearTimeout(transfer.watchdogTimer);
     if (!retrying) {
+        receipts.clear();
         outgoingTransfers.clear();
         recentOutgoingTransfers.clear();
         incomingTransfers.clear();
@@ -1091,7 +1120,6 @@ function transmitWebFile(transfer) {
             n: totalChunks,
             totalChunks,
             d: slice.toString("base64"),
-            data: slice.toString("base64"),
             excludeSelf: true,
         })) {
             handleConnectionDrop(connectionAttempt, "File transfer interrupted");
@@ -1141,6 +1169,7 @@ function requestMissingChunks(transfer) {
     if (transfer.retryCount > 5) {
         if (transfer.watchdogTimer) clearTimeout(transfer.watchdogTimer);
         clearProgress();
+        reportReceipt(transfer.from, transfer.id, "failed", "Missing chunks");
         print(`${c.red}Transfer failed for ${transfer.filename}: connection timed out.${c.reset}`);
         incomingTransfers.delete(transfer.id);
         if (incomingFile === transfer) incomingFile = null;
@@ -1182,17 +1211,21 @@ function finalizeIncomingTransfer(transfer) {
             ? zlib.inflateRawSync(combined, { maxOutputLength: MAX_FILE })
             : combined;
         if (fileBuffer.length !== transfer.size) throw Error("Incomplete file");
+        const digest = crypto.createHash("sha256").update(fileBuffer).digest("hex");
+        if (transfer.sha256 && digest !== transfer.sha256) throw Error("Checksum mismatch");
         const targetMatches = targetFilePath && transfer.target === targetFilePath &&
             path.basename(targetFilePath).toLowerCase() === transfer.filename.toLowerCase();
         const savePath = targetMatches ? targetFilePath : safeFilename(transfer.filename);
         fs.writeFileSync(savePath, fileBuffer);
         if (targetMatches) {
-            targetLastFileHash = crypto.createHash("sha256").update(fileBuffer).digest("hex");
+            targetLastFileHash = digest;
             clearTimeout(targetDebounceTimer);
             saveSession();
         }
+        reportReceipt(transfer.from, transfer.id, targetMatches ? "target" : "saved");
         print(`${c.green}✓ File saved: ${savePath} (${humanSize(fileBuffer.length)})${c.reset}`);
     } catch (err) {
+        reportReceipt(transfer.from, transfer.id, "failed", err.code || "Invalid or incomplete data");
         print(`${c.red}Failed to save incoming file: ${err.message}${c.reset}`);
     } finally {
         incomingTransfers.delete(transfer.id);

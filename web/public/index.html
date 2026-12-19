@@ -123,6 +123,7 @@
       </div>
 
       <div class="header-cluster right">
+        <button type="button" class="nav-btn log-toggle" onclick="document.getElementById('activity').showModal()">Log</button>
         <!-- Remote Capture Trigger (visible when a capture device is online) -->
         <button class="nav-btn capture-trigger-btn hidden" id="capture-trigger-btn" onclick="triggerRemoteCapture()" title="Take photo from remote capture device" aria-label="Take photo from remote capture device">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -186,6 +187,23 @@
         </button>
       </form>
     </footer>
+
+    <dialog id="activity" aria-labelledby="activity-title">
+      <header><strong id="activity-title">Activity log</strong>
+        <button type="button" class="nav-btn" onclick="downloadActivity()" title="Download logs" aria-label="Download logs">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>
+          </svg>
+        </button>
+        <button class="nav-btn log-toggle" onclick="this.closest('dialog').close()">Close</button>
+      </header>
+      <pre id="activity-lines" tabindex="0" aria-label="Activity log"></pre>
+      <header><strong>Heartbeat</strong></header>
+      <section class="heartbeat-panel">
+        <div id="heartbeat-status"></div>
+        <pre id="heartbeat-lines" tabindex="0" aria-label="Heartbeat log"></pre>
+      </section>
+    </dialog>
 
     <!-- Participants Drawer -->
     <div id="drawer-backdrop" class="drawer-backdrop hidden" onclick="toggleParticipantsDrawer()"></div>

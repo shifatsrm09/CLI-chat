@@ -17,7 +17,7 @@ const state = {
   soundEnabled: localStorage.getItem("cfat_sound") !== "false",
   audioCtx: null,
   reconnectAttempts: 0,
-  maxReconnectAttempts: 5,
+  joined: false,
   outgoingTransfers: {}, // id -> transferObj
   incomingTransfers: {}, // id -> transferObj
   fileRegistry: {},      // id -> { id, filename, rawBytes, isIncoming }
@@ -200,14 +200,92 @@ function enterRoom(room, user) {
   connectWebSocket();
 }
 
-let pingTimer = null;
+const MAX_FILE = 5 * 1024 * 1024;
+const historyLines = document.getElementById("activity-lines");
+const heartbeatLines = document.getElementById("heartbeat-lines");
+let pingTimer, connectDeadline, retryTimer;
+let lastPong = 0;
+let lastPing = 0;
+let pendingPeers = new Set();
+const heartbeatStatus = document.getElementById("heartbeat-status");
+
+function heartbeatEvent(kind, message) {
+  const line = document.createElement("span");
+  line.className = kind;
+  line.textContent = new Date().toTimeString().slice(0, 8) + "  " + message + "\n";
+  appendLogLine(heartbeatLines, line);
+}
+
+function logEvent(message) {
+  appendLogLine(historyLines, document.createTextNode(new Date().toISOString() + "  " + message + "\n"));
+}
+
+function appendLogLine(lines, line) {
+  const follow = lines.scrollHeight - lines.scrollTop - lines.clientHeight < 32;
+  lines.appendChild(line);
+  while (lines.childNodes.length > 5000) lines.firstChild.remove();
+  if (follow) lines.scrollTop = lines.scrollHeight;
+}
+
+const activityPanel = document.getElementById("activity");
+const wideChat = matchMedia("(min-width: 960px)");
+function layoutActivity() {
+  activityPanel.close();
+  activityPanel.open = wideChat.matches;
+  historyLines.scrollTop = historyLines.scrollHeight;
+  heartbeatLines.scrollTop = heartbeatLines.scrollHeight;
+}
+wideChat.addEventListener("change", layoutActivity);
+layoutActivity();
+activityPanel.addEventListener("toggle", () => {
+  historyLines.scrollTop = historyLines.scrollHeight;
+  heartbeatLines.scrollTop = heartbeatLines.scrollHeight;
+});
+
+function downloadActivity() {
+  const url = URL.createObjectURL(new Blob(["Activity log\n", historyLines.textContent,
+    "\nHeartbeat\n", heartbeatLines.textContent], { type: "text/plain" }));
+  triggerDownload(url, "chat-activity.txt");
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+setInterval(() => {
+  if (!state.room) return;
+  const age = lastPong ? Math.floor((Date.now() - lastPong) / 1000) + "s since pong" : "waiting for pong";
+  const active = Object.values(state.outgoingTransfers).filter(t => !t.finished).length;
+  const receiving = Object.values(state.incomingTransfers).filter(t => !t.finalized).length;
+  heartbeatStatus.textContent = `${elements.statusText.textContent} · ${age} · ${state.ws?.bufferedAmount || 0} bytes queued · ${active} outgoing · ${receiving} incoming`;
+}, 1000);
+
+function retryConnection(reason) {
+  clearTimeout(connectDeadline);
+  clearInterval(pingTimer);
+  clearTimeout(retryTimer);
+  state.joined = false;
+  lastPong = 0;
+  if (state.ws) {
+    state.ws.onclose = state.ws.onopen = state.ws.onmessage = state.ws.onerror = null;
+    state.ws.close();
+    state.ws = null;
+  }
+  if (!state.room || state.usernameTaken) return;
+  const delay = Math.min(1000 * 2 ** state.reconnectAttempts++, 15000);
+  logEvent(reason + " · retry in " + delay / 1000 + "s");
+  setStatus("connecting", "Reconnecting…");
+  retryTimer = setTimeout(connectWebSocket, delay);
+}
 
 function connectWebSocket() {
+  clearTimeout(retryTimer);
+  clearInterval(pingTimer);
+  clearTimeout(connectDeadline);
+  state.joined = false;
+  logEvent("Connecting to room " + state.room);
   setStatus("connecting", "Connecting...");
 
   // Cleanly close any pre-existing socket to prevent duplicate events
   if (state.ws) {
-    state.ws.onclose = null;
+    state.ws.onopen = state.ws.onclose = null;
     state.ws.onerror = null;
     state.ws.onmessage = null;
     try { state.ws.close(); } catch (_) {}
@@ -230,29 +308,45 @@ function connectWebSocket() {
     state.ws = new WebSocket(endpoint);
   } catch (err) {
     console.error("WebSocket failed:", err);
-    setStatus("offline", "Connection Failed");
+    retryConnection("Connection failed");
     return;
   }
 
+  const socket = state.ws;
+  connectDeadline = setTimeout(() => retryConnection("Room join timed out"), 15000);
   state.ws.onopen = () => {
-    state.reconnectAttempts = 0;
     state.usernameTaken = false;
-    setStatus("connected", "Connected");
-
-    // Periodic 20s keepalive ping to prevent Cloudflare edge timeouts
-    if (pingTimer) clearInterval(pingTimer);
-    pingTimer = setInterval(() => {
-      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-        try {
-          state.ws.send(JSON.stringify({ type: "ping" }));
-        } catch (_) {}
+    logEvent("Socket open · waiting for room");
+    let missed = 0;
+    function heartbeat() {
+      if (socket !== state.ws) return;
+      if (lastPing > lastPong && ++missed >= 5) return retryConnection("Heartbeat timed out");
+      if (lastPong >= lastPing) missed = 0;
+      try {
+        lastPing = Date.now();
+        socket.send(JSON.stringify({ type: "ping" }));
+        heartbeatEvent("sent", "↑ You → relay");
+        if (state.joined) {
+          for (const peer of pendingPeers) heartbeatEvent("pending", peer + " · no reply yet");
+          pendingPeers = new Set(state.participants.filter(name => name !== state.username));
+          if (pendingPeers.size) {
+            socket.send(JSON.stringify({ type: "action", action: "peer_ping", id: lastPing, excludeSelf: true }));
+            heartbeatEvent("sent", "↑ You → " + [...pendingPeers].join(", "));
+          }
+        }
+      } catch {
+        retryConnection("Ping failed");
       }
-    }, 20000);
+    }
+    lastPing = lastPong = 0;
+    pendingPeers.clear();
+    pingTimer = setInterval(heartbeat, 3000);
+    heartbeat();
 
     // Query active capture devices in the room, and announce if we are armed
     setTimeout(() => {
-      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-        state.ws.send(JSON.stringify({ type: "action", action: "capture_query" }));
+      if (socket === state.ws && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "action", action: "capture_query" }));
         if (state.isCaptureArmed) {
           broadcastCaptureStatus(true);
         }
@@ -263,13 +357,18 @@ function connectWebSocket() {
   state.ws.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data);
+      if (data.action?.startsWith("file_")) {
+        logEvent(`← ${data.fromUser || data.user} ${data.action} ${data.id} ${data.filename || ""} ${data.index ?? ""} ${data.reason || ""}`);
+      }
       handleIncomingPacket(data);
     } catch (err) {
-      console.error("Invalid packet:", err);
+      logEvent("Packet error · " + err.message);
     }
   };
 
   state.ws.onclose = (event) => {
+    clearTimeout(connectDeadline);
+    state.joined = false;
     if (pingTimer) {
       clearInterval(pingTimer);
       pingTimer = null;
@@ -287,27 +386,33 @@ function connectWebSocket() {
       return;
     }
 
-    if (!state.room) return;
-    setStatus("offline", "Disconnected");
-    if (state.reconnectAttempts < state.maxReconnectAttempts) {
-      state.reconnectAttempts++;
-      const delay = Math.min(1000 * Math.pow(1.5, state.reconnectAttempts), 8000);
-      setStatus("connecting", `Reconnecting in ${Math.round(delay / 1000)}s...`);
-      setTimeout(() => {
-        if (state.room && !state.usernameTaken) connectWebSocket();
-      }, delay);
-    }
+    retryConnection("Socket closed " + event.code + " " + event.reason);
   };
 
-  state.ws.onerror = (err) => {
-    console.warn("WebSocket error:", err);
-  };
+  state.ws.onerror = () => logEvent("WebSocket error");
 }
 
 function handleIncomingPacket(packet) {
   switch (packet.type) {
+    case "pong":
+      lastPong = Date.now();
+      state.reconnectAttempts = 0;
+      heartbeatEvent("confirmed", "✓ Relay replied · " + (lastPong - lastPing) + " ms");
+      break;
     case "room_state":
+      clearTimeout(connectDeadline);
       updateParticipants(packet.users || []);
+      if (!state.joined) {
+        state.joined = true;
+        setStatus("connected", "Connected");
+        logEvent("Room joined");
+        for (const t of Object.values(state.incomingTransfers)) {
+          if (!t.finalized) requestMissingChunks(t);
+        }
+        for (const t of Object.values(state.outgoingTransfers)) {
+          if (!t.finished) retryDelivery(t);
+        }
+      }
       if (!state.hasJoinedRoom || state.room !== packet.room) {
         renderSystemMessage(`Joined room ${packet.room}`);
         state.hasJoinedRoom = true;
@@ -315,18 +420,21 @@ function handleIncomingPacket(packet) {
       break;
 
     case "user_joined":
+      logEvent(packet.user + " joined");
       updateParticipants(packet.users || []);
       renderSystemMessage(`${packet.user} entered the room`);
       playChime("join");
       break;
 
     case "user_left":
+      logEvent(packet.user + " left");
       updateParticipants(packet.users || []);
       renderSystemMessage(`${packet.user} left the room`);
       cleanupUserFileTransfers(packet.user);
       break;
 
     case "error":
+      logEvent("Server error · " + packet.error);
       if (packet.code === "USERNAME_TAKEN") {
         state.usernameTaken = true;
         showToast(packet.error || "Handle already taken in this room.");
@@ -356,11 +464,25 @@ function handleActionPacket(packet) {
   const action = packet.action;
 
   switch (action) {
+    case "peer_ping":
+      if (sender && sender !== state.username && Number.isSafeInteger(packet.id)) {
+        heartbeatEvent("received", "↓ " + sender + " → you");
+        state.ws.send(JSON.stringify({ type: "action", action: "peer_pong", id: packet.id, to: sender }));
+      }
+      break;
+    case "peer_pong":
+      if (packet.id === lastPing && pendingPeers.delete(sender)) {
+        heartbeatEvent("confirmed", "✓ " + sender + " replied · " + (Date.now() - lastPing) + " ms");
+      }
+      break;
     case "whisper":
       renderWhisperMessage(sender, state.username, packet.message, packet.timestamp || Date.now(), false);
       playChime("msg");
       break;
 
+    case "file_receipt":
+      recordDelivery(packet, sender);
+      break;
     case "file_offer":
       handleIncomingFileOffer(packet);
       break;
@@ -574,16 +696,16 @@ function initDragAndDrop() {
   });
 }
 
-async function sendFile(file) {
+async function sendFile(file, originalSender) {
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
     return showToast("Not connected to room");
   }
-  if (file.size > 100 * 1024 * 1024) {
-    return showToast("File too large (100MB limit)");
-  }
+  if (file.size > MAX_FILE) return showToast("File too large (5 MiB limit)");
+  const socket = state.ws;
+  if (!state.joined) return showToast("Waiting for room connection");
 
   showToast(`Preparing ${file.name}...`);
-  const transferId = Math.random().toString(36).substring(2, 10);
+  const transferId = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
   const rawBuffer = await file.arrayBuffer();
   const rawBytes = new Uint8Array(rawBuffer);
 
@@ -598,12 +720,24 @@ async function sendFile(file) {
     }
   } catch (_) {}
 
-  const totalChunks = payloadBytes.length > 0 ? Math.ceil(payloadBytes.length / WEB_FILE_SLICE) : 0;
+  const totalChunks = Math.ceil(payloadBytes.length / WEB_FILE_SLICE);
+  const sha256 = crypto.subtle && Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", rawBytes)),
+    b => b.toString(16).padStart(2, "0")).join("");
+  if (socket !== state.ws || !state.joined) return showToast("Connection changed. Please resend.");
+  const peers = state.participants.filter(u => u !== state.username);
+  if (originalSender && !peers.includes(originalSender)) peers.push(originalSender);
+  for (const old of Object.values(state.outgoingTransfers)) {
+    if (old.filename === file.name && !old.finished) finishDelivery(old, "Superseded by newer edit");
+  }
 
   const transfer = {
     id: transferId,
     filename: file.name,
     size: file.size,
+    sha256,
+    waiting: new Set(peers),
+    attempts: 0,
+    finished: false,
     payload: payloadBytes,
     compressed: isCompressed ? 1 : 0,
     totalChunks,
@@ -616,6 +750,7 @@ async function sendFile(file) {
 
   state.fileRegistry[transferId] = {
     id: transferId,
+    originalSender,
     filename: file.name,
     rawBytes: rawBytes,
     isIncoming: false,
@@ -623,35 +758,97 @@ async function sendFile(file) {
 
   transfer.cardEl = renderOutgoingFileCard(transfer);
 
-  // 1. Broadcast file_offer to the entire room
-  state.ws.send(JSON.stringify({
-    type: "action",
-    action: "file_offer",
-    id: transferId,
-    filename: file.name,
-    size: file.size,
-    compressed: transfer.compressed,
-    totalChunks: transfer.totalChunks,
-    excludeSelf: true,
-  }));
+  transfer.status = document.createElement("div");
+  transfer.status.className = "delivery-status";
+  transfer.cardEl.appendChild(transfer.status);
+  if (!peers.length) return finishDelivery(transfer, "No recipients in room");
+  retryDelivery(transfer);
+}
 
-  // 2. Wait 150ms for peers to register incoming transfer, then broadcast chunks to the room
-  transfer.timer = setTimeout(() => {
-    transmitOutgoingFile(transfer);
-  }, 150);
+function sendPart(ws, part) {
+  if (ws !== state.ws || ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    ws.send(JSON.stringify({ type: "action", ...part }));
+    logEvent(`→ ${part.to || "room"} ${part.action} ${part.id} ${part.filename || ""} ${part.index ?? ""}`);
+    return true;
+  } catch {
+    retryConnection("File send interrupted");
+    return false;
+  }
+}
+
+function finishDelivery(t, label) {
+  if (t.finished) return;
+  t.finished = true;
+  clearTimeout(t.retry);
+  const raw = state.fileRegistry[t.id]?.rawBytes;
+  updateOutgoingFileCardDone(t.cardEl, label, t.id, t.filename, isTextFile(t.filename, raw || t.payload));
+  logEvent(t.filename + " · " + label);
+  scheduleTransferPruning(t.id);
+}
+
+function recordDelivery(packet, peer) {
+  const t = state.outgoingTransfers[packet.id];
+  if (!t || !t.waiting.has(peer)) return;
+  const result = { target: "Saved to target", saved: "Saved separately", received: "Received in browser", failed: "Failed" }[packet.result];
+  if (typeof result !== "string") return;
+  t.waiting.delete(peer);
+  if (packet.result === "failed") t.failed = true;
+  const line = document.createElement("div");
+  line.textContent = peer + " · " + result + (packet.reason ? " · " + packet.reason : "");
+  t.status.appendChild(line);
+  logEvent(t.filename + " · " + line.textContent);
+  if (!t.waiting.size) finishDelivery(t, t.failed ? "Delivery failed for some recipients" : "Delivery confirmed");
+}
+
+function retryDelivery(t) {
+  clearTimeout(t.retry);
+  if (t.finished || !state.joined || state.outgoingTransfers[t.id] !== t) return;
+  if (++t.attempts > 5) return finishDelivery(t, "Unconfirmed · " + [...t.waiting].join(", "));
+  const { id, filename, size, compressed, totalChunks, sha256 } = t;
+  const socket = state.ws;
+  const attempt = t.attempts;
+  const peers = [...t.waiting];
+  if (!peers.some(peer => state.participants.includes(peer))) {
+    const message = "Waiting for " + peers.join(", ") + " to reconnect";
+    logEvent(t.filename + " · " + message);
+    updateFileCardStatus(t.cardEl, message, 0);
+    t.retry = setTimeout(() => retryDelivery(t), 8000);
+    return;
+  }
+  const initial = attempt === 1;
+  function transmit(part) {
+    if (initial) return sendPart(socket, { ...part, excludeSelf: true });
+    return peers.every(to => !t.waiting.has(to) || sendPart(socket, { ...part, to }));
+  }
+  if (!transmit({ action: "file_offer", id, filename, size, compressed, totalChunks, sha256 })) return;
+  let index = 0;
+  function tick() {
+    if (socket !== state.ws || t.finished || attempt !== t.attempts || state.outgoingTransfers[id] !== t) return;
+    if (socket.bufferedAmount > 256 * 1024) {
+      t.retry = setTimeout(tick, 50);
+      return;
+    }
+    if (index === totalChunks) {
+      if (!transmit({ action: "file_done", id, totalChunks })) return;
+      updateFileCardStatus(t.cardEl, "Awaiting confirmation · " + [...t.waiting].join(", "), 100);
+      t.retry = setTimeout(() => retryDelivery(t), 8000);
+      return;
+    }
+    const start = index * WEB_FILE_SLICE;
+    const d = uint8ToBase64(t.payload.subarray(start, start + WEB_FILE_SLICE));
+    if (!transmit({ action: "file_chunk", id, index, i: index, n: totalChunks, d })) return;
+    index++;
+    updateFileCardStatus(t.cardEl, "Sending · attempt " + attempt, Math.round(index * 100 / totalChunks));
+    t.retry = setTimeout(tick, WEB_CHUNK_PACE_MS);
+  }
+  // WebSocket preserves offer/chunk order. Give a retry time to return a cached receipt.
+  t.retry = setTimeout(tick, initial ? 0 : 300);
 }
 
 function handlePeerFileAccept(packet) {
   const transfer = state.outgoingTransfers[packet.id];
-  if (!transfer) return;
-  const peer = packet.fromUser || packet.user;
-  if (peer) transfer.acceptedBy.add(peer);
-
-  // If not yet transmitting, start transmission immediately
-  if (!transfer.isTransmitting) {
-    if (transfer.timer) clearTimeout(transfer.timer);
-    transmitOutgoingFile(transfer);
-  }
+  if (transfer) transfer.acceptedBy.add(packet.fromUser || packet.user);
 }
 
 function handlePeerFileReject(packet) {
@@ -673,15 +870,11 @@ function handlePeerFileRequestChunks(packet) {
   const missingList = packet.missing.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < totalChunks);
   let mIdx = 0;
 
+  const socket = state.ws;
   function sendNextRetryChunk() {
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN || mIdx >= missingList.length) {
-      state.ws?.send(JSON.stringify({
-        type: "action",
-        action: "file_done",
-        to: peer,
-        id: transfer.id,
-        totalChunks,
-      }));
+    if (state.ws !== socket || transfer.finished || !transfer.waiting.has(peer)) return;
+    if (mIdx >= missingList.length) {
+      sendPart(socket, { action: "file_done", to: peer, id: transfer.id, totalChunks });
       return;
     }
     const idx = missingList[mIdx++];
@@ -689,8 +882,7 @@ function handlePeerFileRequestChunks(packet) {
     const slice = payload.subarray(start, start + WEB_FILE_SLICE);
     const b64 = uint8ToBase64(slice);
 
-    state.ws.send(JSON.stringify({
-      type: "action",
+    if (!sendPart(socket, {
       action: "file_chunk",
       to: peer,
       id: transfer.id,
@@ -699,119 +891,10 @@ function handlePeerFileRequestChunks(packet) {
       n: totalChunks,
       totalChunks,
       d: b64,
-    }));
+    })) return;
     setTimeout(sendNextRetryChunk, 15);
   }
   sendNextRetryChunk();
-}
-
-// Unthrottled timer helper for background tab chunk streaming
-let bgTimerWorker = null;
-try {
-  const blob = new Blob([`
-    let t = null;
-    self.onmessage = function(e) {
-      if (e.data.action === 'start') {
-        if (t) clearTimeout(t);
-        t = setTimeout(() => self.postMessage('tick'), e.data.ms || 25);
-      } else if (e.data.action === 'stop') {
-        if (t) clearTimeout(t);
-        t = null;
-      }
-    };
-  `], { type: "application/javascript" });
-  bgTimerWorker = new Worker(URL.createObjectURL(blob));
-} catch (_) {}
-
-function scheduleChunkTick(fn, ms) {
-  if (bgTimerWorker) {
-    const handler = (e) => {
-      if (e.data === 'tick') {
-        bgTimerWorker.removeEventListener('message', handler);
-        fn();
-      }
-    };
-    bgTimerWorker.addEventListener('message', handler);
-    bgTimerWorker.postMessage({ action: 'start', ms });
-    return { stop: () => bgTimerWorker.postMessage({ action: 'stop' }) };
-  } else {
-    const t = setTimeout(fn, ms);
-    return { stop: () => clearTimeout(t) };
-  }
-}
-
-function transmitOutgoingFile(transfer) {
-  if (transfer.isTransmitting) return;
-  transfer.isTransmitting = true;
-
-  const payload = transfer.payload;
-  const totalChunks = transfer.totalChunks;
-  let chunkIndex = 0;
-
-  updateFileCardStatus(transfer.cardEl, `Sending to room...`, 0);
-
-  if (totalChunks === 0) {
-    state.ws.send(JSON.stringify({
-      type: "action",
-      action: "file_done",
-      id: transfer.id,
-      totalChunks: 0,
-      excludeSelf: true,
-    }));
-    const regItem = state.fileRegistry[transfer.id];
-    const isText = isTextFile(transfer.filename, regItem ? regItem.rawBytes : transfer.payload);
-    updateOutgoingFileCardDone(transfer.cardEl, `✓ Sent to room`, transfer.id, transfer.filename, isText);
-    scheduleTransferPruning(transfer.id);
-    return;
-  }
-
-  function sendNextChunk() {
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN || !state.outgoingTransfers[transfer.id]) {
-      return;
-    }
-
-    if (chunkIndex >= totalChunks) {
-      state.ws.send(JSON.stringify({
-        type: "action",
-        action: "file_done",
-        id: transfer.id,
-        totalChunks,
-        excludeSelf: true,
-      }));
-      const regItem = state.fileRegistry[transfer.id];
-      const isText = isTextFile(transfer.filename, regItem ? regItem.rawBytes : transfer.payload);
-      updateOutgoingFileCardDone(transfer.cardEl, `✓ Sent to room`, transfer.id, transfer.filename, isText);
-      scheduleTransferPruning(transfer.id);
-      return;
-    }
-
-    const start = chunkIndex * WEB_FILE_SLICE;
-    const slice = payload.subarray(start, start + WEB_FILE_SLICE);
-    const b64 = uint8ToBase64(slice);
-
-    // Broadcast chunk to entire room (no "to" parameter, excludeSelf: true)
-    state.ws.send(JSON.stringify({
-      type: "action",
-      action: "file_chunk",
-      id: transfer.id,
-      i: chunkIndex,
-      index: chunkIndex,
-      n: totalChunks,
-      totalChunks: totalChunks,
-      d: b64,
-      data: b64,
-      excludeSelf: true,
-    }));
-
-    chunkIndex++;
-    const pct = Math.round((chunkIndex / totalChunks) * 100);
-    const approxBytes = Math.min(transfer.size, Math.round((chunkIndex / totalChunks) * transfer.size));
-    updateFileCardStatus(transfer.cardEl, `Sending (${humanSize(approxBytes)} / ${humanSize(transfer.size)})...`, pct);
-
-    transfer.timer = scheduleChunkTick(sendNextChunk, WEB_CHUNK_PACE_MS);
-  }
-
-  sendNextChunk();
 }
 
 function scheduleTransferPruning(id) {
@@ -835,12 +918,23 @@ function handleIncomingFileOffer(packet) {
   const compressed = Boolean(packet.compressed);
   const totalChunks = Number(packet.totalChunks) || 0;
 
-  // Ignore duplicate offer if already finalized or in progress
-  if (state.incomingTransfers[id] && state.incomingTransfers[id].finalized) return;
+  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return;
+  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE ||
+      !Number.isInteger(totalChunks) || totalChunks < 0 || totalChunks > 320 || (!totalChunks && size)) {
+    sendPart(state.ws, { action: "file_receipt", id, to: sender, result: "failed", reason: "Invalid size or over 5 MiB" });
+    return;
+  }
+  const prior = state.incomingTransfers[id];
+  if (prior) {
+    if (prior.from === sender && prior.receipt) sendPart(state.ws, prior.receipt);
+    return;
+  }
 
   const transfer = {
     id,
     from: sender,
+    sha256: packet.sha256,
+    bytes: 0,
     filename,
     size,
     compressed,
@@ -920,6 +1014,9 @@ function handleIncomingFileChunk(packet) {
   if (t.chunks[idx] !== null) return; // duplicate chunk
 
   const chunkBuf = base64ToUint8(b64);
+  t.bytes += chunkBuf.length;
+  if (t.bytes > MAX_FILE) return failIncoming(t, "File exceeds 5 MiB");
+  t.retryCount = 0;
   t.chunks[idx] = chunkBuf;
   t.receivedChunks++;
 
@@ -961,7 +1058,7 @@ function requestMissingChunks(t) {
   t.retryCount = (t.retryCount || 0) + 1;
   if (t.retryCount > 5) {
     if (t.watchdogTimer) clearTimeout(t.watchdogTimer);
-    updateFileCardStatus(t.cardEl, "Transfer incomplete (connection lost)", 100);
+    failIncoming(t, "Missing chunks");
     return;
   }
 
@@ -1001,6 +1098,19 @@ function handlePeerFileCancel(packet) {
   }
 }
 
+function incomingReceipt(t, result, reason) {
+  clearTimeout(t.watchdogTimer);
+  t.chunks = [];
+  t.receipt = { action: "file_receipt", to: t.from, id: t.id, result, reason };
+  if (state.incomingTransfers[t.id] === t && state.ws) sendPart(state.ws, t.receipt);
+}
+
+function failIncoming(t, reason) {
+  t.finalized = true;
+  updateFileCardDone(t.cardEl, reason);
+  incomingReceipt(t, "failed", reason);
+}
+
 async function finalizeIncomingFile(t) {
   if (t.finalized) return;
   t.finalized = true;
@@ -1027,11 +1137,17 @@ async function finalizeIncomingFile(t) {
     try {
       finalBytes = await decompressDeflateRaw(combined);
     } catch (err) {
-      console.warn("Decompression error, using raw:", err);
-      finalBytes = combined;
+      return failIncoming(t, "Decompression failed");
     }
   }
 
+  if (finalBytes.length !== t.size) return failIncoming(t, "Incomplete file");
+  if (t.sha256 && crypto.subtle) {
+    const digest = await crypto.subtle.digest("SHA-256", finalBytes);
+    const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+    if (hex !== t.sha256) return failIncoming(t, "Checksum mismatch");
+  }
+  if (state.incomingTransfers[t.id] !== t) return;
   const blob = new Blob([finalBytes]);
   const blobUrl = URL.createObjectURL(blob);
   t.downloadUrl = blobUrl;
@@ -1039,6 +1155,7 @@ async function finalizeIncomingFile(t) {
 
   state.fileRegistry[t.id] = {
     id: t.id,
+    originalSender: t.from,
     filename: t.filename,
     rawBytes: finalBytes,
     isIncoming: true,
@@ -1048,12 +1165,14 @@ async function finalizeIncomingFile(t) {
 
   updateFileCardReady(t.cardEl, t.filename, humanSize(finalBytes.length), blobUrl, t.id, isText);
   playChime("msg");
+  incomingReceipt(t, "received");
   showToast(`File ready: ${t.filename}`);
 }
 
 function cleanupUserFileTransfers(peerName) {
   for (const [id, t] of Object.entries(state.incomingTransfers)) {
     if (t.from === peerName && !t.finalized) {
+      clearTimeout(t.watchdogTimer);
       updateFileCardDone(t.cardEl, `${peerName} disconnected`);
       delete state.incomingTransfers[id];
     }
@@ -1420,16 +1539,18 @@ async function compressDeflateRaw(uint8Array) {
 }
 
 async function decompressDeflateRaw(uint8Array) {
-  if (typeof DecompressionStream === "undefined") return uint8Array;
-  const ds = new DecompressionStream("deflate-raw");
-  const writer = ds.writable.getWriter();
-  writer.write(uint8Array);
-  writer.close();
+  const stream = new Blob([uint8Array]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  const reader = stream.getReader();
   const chunks = [];
-  const reader = ds.readable.getReader();
+  let length = 0;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
+    length += value.length;
+    if (length > MAX_FILE) {
+      await reader.cancel();
+      throw Error("File exceeds 5 MiB");
+    }
     chunks.push(value);
   }
   const total = chunks.reduce((acc, c) => acc + c.length, 0);
@@ -1508,6 +1629,16 @@ function leaveRoom() {
   state.remoteCaptureDevices = {};
   updateCaptureTriggerButtonVisibility();
 
+  clearTimeout(connectDeadline);
+  clearTimeout(retryTimer);
+  for (const t of Object.values(state.incomingTransfers)) clearTimeout(t.watchdogTimer);
+  for (const t of Object.values(state.outgoingTransfers)) clearTimeout(t.retry);
+  state.incomingTransfers = {};
+  state.outgoingTransfers = {};
+  state.recentOutgoingTransfers = {};
+  state.fileRegistry = {};
+  state.participants = [];
+  state.joined = false;
   state.room = "";
   state.hasJoinedRoom = false;
   state.usernameTaken = false;
@@ -1777,13 +1908,16 @@ async function saveAndResendFile() {
   let filename = elements.editorFilename ? elements.editorFilename.value.trim() : "";
   if (!filename) filename = "demo.txt";
 
+  if (new Blob([text]).size > MAX_FILE) return showToast("File too large (5 MiB limit)");
+  if (!state.joined) return showToast("Waiting for room connection");
+  const originalSender = state.fileRegistry[state.activeEditingTransferId]?.originalSender;
   closeFileEditor();
 
   const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
   const file = new File([blob], filename, { type: "text/plain;charset=utf-8" });
 
   showToast(`Broadcasting edited ${filename}...`);
-  await sendFile(file);
+  await sendFile(file, originalSender);
 }
 
 function downloadEditedFile() {
